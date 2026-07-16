@@ -1,0 +1,9 @@
+units:
+  nm: {aliases: [nm], target: nm, factor: 1.0}
+  um: {aliases: [um, μm, µm], target: nm, factor: 1000.0}
+  s: {aliases: [s, sec, second], target: s, factor: 1.0}
+  ms: {aliases: [ms], target: s, factor: 0.001}
+  W: {aliases: [W, watt], target: W, factor: 1.0}
+  mTorr: {aliases: [mTorr], target: mTorr, factor: 1.0}
+  degree: {aliases: [degree, deg, °], target: degree, factor: 1.0}
+

@@ -1,0 +1,5 @@
+minimum_nonempty_cells: 2
+connectivity: orthogonal
+low_confidence_threshold: 0.65
+retain_unknown: true
+

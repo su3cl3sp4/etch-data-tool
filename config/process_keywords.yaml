@@ -1,0 +1,13 @@
+process_classes:
+  FTV: [FTV, fictional ftv]
+  VB: [VB, fictional vb]
+block_types:
+  recipe: [recipe, 配方, gas flow, pressure, power]
+  recipe_step: [step name, recipe step, 步驟]
+  measurement: [measurement, top cd, bottom cd, width, 量測]
+  before_after_comparison: [before, after, 前, 後]
+  engineer_comment: [comment, remark, 備註]
+  conclusion: [conclusion, 結論]
+  experiment_metadata: [experiment id, run id, 實驗編號]
+  wafer_information: [wafer id, wafer, 晶圓]
+  lot_information: [lot id, lot, 批號]
