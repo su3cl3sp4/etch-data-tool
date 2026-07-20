@@ -7,13 +7,14 @@ name = "etch-data-tool"
 version = "0.1.0"
 description = "Offline, traceable discovery and ETL for heterogeneous experiment workbooks"
 requires-python = ">=3.11"
-dependencies = ["openpyxl>=3.1", "PyYAML>=6.0", "Pillow>=10.0"]
+dependencies = ["openpyxl>=3.1", "PyYAML>=6.0", "Pillow>=10.0", "pandas>=2.2", "streamlit>=1.41"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11"]
 
 [project.scripts]
 etch-data-tool = "etch_data_tool.cli:main"
+etch-data-app = "etch_data_tool.app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

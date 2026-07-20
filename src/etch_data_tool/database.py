@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS measurements(id INTEGER PRIMARY KEY, experiment_id IN
 CREATE TABLE IF NOT EXISTS comments(id INTEGER PRIMARY KEY, experiment_id INTEGER, field_id INTEGER, comment_text TEXT);
 CREATE TABLE IF NOT EXISTS image_metadata(id INTEGER PRIMARY KEY, sheet_id INTEGER, anchor TEXT, row_number INTEGER, column_number INTEGER, width_px REAL, height_px REAL, image_format TEXT);
 CREATE TABLE IF NOT EXISTS field_mappings(id INTEGER PRIMARY KEY, alias TEXT, normalized_name TEXT, confidence REAL, approval_status TEXT);
+CREATE TABLE IF NOT EXISTS process_classifications(id INTEGER PRIMARY KEY, sheet_id INTEGER UNIQUE, process_class TEXT, confidence REAL, matched_keywords_json TEXT, requires_review INTEGER);
+CREATE TABLE IF NOT EXISTS field_edit_history(id INTEGER PRIMARY KEY, field_id INTEGER, edited_at TEXT DEFAULT CURRENT_TIMESTAMP, reviewer TEXT, action TEXT, before_json TEXT, after_json TEXT, reviewer_note TEXT);
 CREATE TABLE IF NOT EXISTS validation_issues(id INTEGER PRIMARY KEY, import_run_id INTEGER, issue_type TEXT, file_name TEXT, message TEXT, details_json TEXT);
 """
 
@@ -40,6 +42,14 @@ def import_result(result: dict[str,Any],db_path: Path,input_path: Path) -> dict[
             wid=con.execute("INSERT INTO workbook_versions(source_file_id,sha256,version_number,file_size,imported_at,import_run_id) VALUES(?,?,?,?,?,?)",(source_id,file["sha256"],version,file["size"],now,run)).lastrowid; report["new_versions"]+=1
             for profile in [s for s in result["sheets"] if s["file_name"]==file["file_name"]]:
                 sid=con.execute("INSERT INTO sheets(workbook_version_id,sheet_name,profile_json) VALUES(?,?,?)",(wid,profile["sheet_name"],json.dumps(profile,ensure_ascii=False))).lastrowid; report["sheets"]+=1
+                classification = next((item for item in result["classifications"]
+                                       if item["file_name"] == file["file_name"]
+                                       and item["sheet_name"] == profile["sheet_name"]), None)
+                if classification:
+                    con.execute("INSERT INTO process_classifications(sheet_id,process_class,confidence,matched_keywords_json,requires_review) VALUES(?,?,?,?,?)",
+                                (sid, classification["process_class"], classification["confidence"],
+                                 json.dumps(classification["matched_keywords"], ensure_ascii=False),
+                                 int(classification["requires_review"])))
                 for image in [i for i in result["images"] if i["file_name"]==file["file_name"] and i["sheet_name"]==profile["sheet_name"]]:
                     con.execute("INSERT INTO image_metadata(sheet_id,anchor,row_number,column_number,width_px,height_px,image_format) VALUES(?,?,?,?,?,?,?)",(sid,image["anchor"],image["row"],image["column"],image["width_px"],image["height_px"],image["format"]))
                 for block in [b for b in result["blocks"] if b["file_name"]==file["file_name"] and b["sheet_name"]==profile["sheet_name"]]:
