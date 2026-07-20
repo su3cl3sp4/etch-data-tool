@@ -42,7 +42,10 @@ def extract_fields(block: Block, config_dir=None) -> list[ExtractedField]:
     elif len(matrix)>=3 and all(len(r)>0 for r in matrix) and sum(isinstance(r[0],str) for r in matrix[1:])>=2:
         rule="vertical_record" if len(first)<=2 else "header_row"
     if any("before" in str(v).lower() for v in first) and any("after" in str(v).lower() for v in first): rule="before_after"
-    if len(matrix)>=2 and any(v in (None,"") for v in matrix[0]) and len([v for v in matrix[1] if v not in (None,"")])>=2: rule="multi_level_header"
+    first_row_blanks = [index for index, value in enumerate(matrix[0]) if value in (None, "")]
+    internal_blanks = [index for index in first_row_blanks if index > 0]
+    if len(matrix)>=2 and internal_blanks and len([v for v in matrix[1] if v not in (None,"")])>=2:
+        rule="multi_level_header"
     records=[]
     def add(raw_name,value,row,col,confidence=.82):
         name,unit=_clean(raw_name); normalized=_mapping(name,config_dir)
@@ -53,7 +56,8 @@ def extract_fields(block: Block, config_dir=None) -> list[ExtractedField]:
             if len(row)>=2 and row[0] not in (None,""): add(row[0],row[1],r,1)
     else:
         header_row=1 if rule=="multi_level_header" else 0
-        headers=matrix[header_row]
+        headers=[value if value not in (None, "") else f"unnamed_column_{index + 1}"
+                 for index, value in enumerate(matrix[header_row])]
         for r,row in enumerate(matrix[header_row+1:],header_row+1):
             for c,header in enumerate(headers):
                 if header not in (None,"") and c<len(row): add(header,row[c],r,c)

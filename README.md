@@ -23,7 +23,22 @@ python -m etch_data_tool inspect .\sample_data --output .\output\inspect
 python -m etch_data_tool import .\sample_data --database .\data\etch_data.db --output .\output\import
 python -m etch_data_tool report --database .\data\etch_data.db
 python -m etch_data_tool export-tcad .\sample_data --output .\output\tcad
+python -m streamlit run src\etch_data_tool\app.py --server.address 127.0.0.1
 ```
+
+## 多維搜尋、趨勢與人工回寫
+
+介面可全文搜尋氣體名稱、站點、Recipe 或結論文字，並把命中來源列的其他欄位一併帶回。使用者可選擇多個標準變數，檢視長表、來源列寬表、散佈圖或折線趨勢。
+
+人工確認採可稽核的 round-trip：
+
+```powershell
+python -m etch_data_tool export-review --database .\data\etch_data.db --output .\output\review.csv --text N2
+# 修改 proposed_*、action、reviewer_note 後：
+python -m etch_data_tool apply-review --database .\data\etch_data.db --input .\output\review.csv --reviewer your_name
+```
+
+`action` 可填 `keep`、`approve`、`update`。程式會核對檔案 Hash、版本、工作表、Block、座標與原始值；來源資訊不一致時拒絕更新。每次修改都寫入 `field_edit_history`，不覆蓋原始欄名與原始值。
 
 清除測試輸出：
 
@@ -43,4 +58,3 @@ Remove-Item -Force .\data\*.db -ErrorAction SilentlyContinue
 6. 不要把真實輸入、SQLite 或 output 提交到 Git。
 
 程式不呼叫外部 API、不做 OCR、不分析 TEM 圖片內容，也不修改來源 Excel。圖片只保留工作表、數量、錨點、大小及格式。
-

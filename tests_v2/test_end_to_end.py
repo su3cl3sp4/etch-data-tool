@@ -1,8 +1,9 @@
 from pathlib import Path
-import hashlib, json, sqlite3
+import csv, hashlib, json, sqlite3
 from openpyxl import load_workbook
 from etch_data_tool.blocks import detect_blocks
 from etch_data_tool.database import import_result
+from etch_data_tool.analysis import apply_review, export_review, pivot_records, query_fields
 from etch_data_tool.extract import extract_fields
 from etch_data_tool.generate_samples import generate_samples
 from etch_data_tool.pipeline import inspect_directory
@@ -69,6 +70,34 @@ def test_reports_and_tcad_export(tmp_path):
 
 def test_database_required_tables(tmp_path):
     data=tmp_path/"data"; generate_samples(data); db=tmp_path/"test.db"; import_result(inspect_directory(data),db,data)
-    required={"source_files","workbook_versions","sheets","detected_blocks","experiments","recipes","recipe_steps","extracted_fields","measurements","comments","image_metadata","field_mappings","import_runs","validation_issues"}
+    required={"source_files","workbook_versions","sheets","detected_blocks","experiments","recipes","recipe_steps","extracted_fields","measurements","comments","image_metadata","field_mappings","import_runs","validation_issues","process_classifications","field_edit_history"}
     with sqlite3.connect(db) as con: tables={r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert required<=tables
+
+def test_leading_blank_header_is_not_treated_as_multilevel(tmp_path):
+    from openpyxl import Workbook
+    data=tmp_path/"data"; data.mkdir(); workbook=Workbook(); sheet=workbook.active; sheet.title="Complex"
+    sheet.append([None,"qwa","qwef","qef"]); sheet.append(["sample-a",6,"a/v/h/w","reaction+N2"])
+    workbook.save(data/"bilingual_complex.xlsx")
+    result=inspect_directory(data); fields=result["fields"]
+    assert any(f["raw_field_name"]=="unnamed_column_1" and f["raw_value"]=="sample-a" for f in fields)
+    assert any(f["raw_field_name"]=="qwa" and f["raw_value"]==6 and f["cell_coordinate"]=="B2" for f in fields)
+    assert all(f["extraction_rule"]=="header_row" for f in fields)
+
+def test_search_returns_sibling_variables_and_review_round_trip(tmp_path):
+    from openpyxl import Workbook
+    data=tmp_path/"data"; data.mkdir(); workbook=Workbook(); sheet=workbook.active
+    sheet.append([None,"qwa","qef"]); sheet.append(["sample-a",6,"reaction+N2"]); workbook.save(data/"complex.xlsx")
+    database=tmp_path/"analysis.db"; import_result(inspect_directory(data),database,data)
+    records=query_fields(database,text="N2")
+    assert {record["raw_field_name"] for record in records}>={"unnamed_column_1","qwa","qef"}
+    assert pivot_records(records)[0]["qwa"]==6.0
+    review=export_review(database,tmp_path/"review.csv",text="N2")
+    content=review.read_text(encoding="utf-8-sig")
+    rows=list(csv.DictReader(content.splitlines())); target=next(row for row in rows if row["raw_field_name"]=="qwa")
+    target["proposed_normalized_name"]="response_score"; target["action"]="update"
+    with review.open("w",encoding="utf-8-sig",newline="") as stream:
+        writer=csv.DictWriter(stream,fieldnames=rows[0].keys()); writer.writeheader(); writer.writerows(rows)
+    summary=apply_review(database,review,"tester"); assert summary["updated"]==1
+    assert any(record["normalized_field_name"]=="response_score" for record in query_fields(database,text="N2"))
+    with sqlite3.connect(database) as connection: assert connection.execute("SELECT COUNT(*) FROM field_edit_history").fetchone()[0]==1

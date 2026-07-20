@@ -1,5 +1,9 @@
 # FINAL REPORT
 
+## 0.2.0 Update — Multidimensional Analysis
+
+2026-07-21 已加入來源列層級的多維 pivot、全文關聯搜尋、Streamlit 圖表介面，以及可稽核的 review CSV 回寫。使用者擴充的 bilingual 複雜案例揭露 leading-blank header 問題；修正後，左右並排區塊可分別解析，空白表頭保留為待審查欄位，且搜尋 N2 能帶回同列全部變數。測試資料庫實測為 24 個版本、25 張工作表、27 個區塊、373 個欄位值；12 項測試、Ruff、mypy 與 Streamlit AppTest 均通過。完整更新見 `CHANGELOG.md` 與 `docs/MULTIDIMENSIONAL_ANALYSIS.md`。
+
 ## 1. Executive Summary
 
 已完成可上傳私人 GitHub 的第一版離線 Excel ETL。它使用完全合成資料，可產生 24 種 Excel 情境及一個損壞檔，讀取多工作表、盤點公式/合併儲存格/圖片、偵測多區塊、擷取欄位、分類 FTV/VB/Unknown、進行 Hash 增量匯入、輸出人類報告與通用 TCAD 前處理 CSV/JSON。
@@ -136,4 +140,3 @@ python -m etch_data_tool export-tcad .\sample_data --output .\output\tcad
 ## 25. 建議下一步
 
 白天先執行小批次 inspect，不直接匯入大量資料。以實際誤判建立匿名結構案例，優先改善 block boundary、record linkage 與人工審查 UI，再把已核准欄位轉入 experiments/recipes/measurements。
-
