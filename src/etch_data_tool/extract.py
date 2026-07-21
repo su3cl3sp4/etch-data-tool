@@ -22,6 +22,15 @@ def _mapping(name: str, config_dir=None) -> str:
         if key in {re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", str(x).lower()) for x in candidates}: return standard
     return name.lower().replace(" ", "_")
 
+def _is_configured_field(name: str, config_dir=None) -> bool:
+    dictionary = load_yaml("field_dictionary.yaml", config_dir).get("fields", {})
+    key = re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", name.lower())
+    return any(
+        key in {re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", str(candidate).lower())
+                for candidate in [standard, *spec.get("aliases", [])]}
+        for standard, spec in dictionary.items()
+    )
+
 def _dtype(value: Any) -> str:
     if value in (None,"","N/A","-"): return "missing"
     return "number" if isinstance(value,(int,float)) and not isinstance(value,bool) else "text"
@@ -37,7 +46,14 @@ def extract_fields(block: Block, config_dir=None) -> list[ExtractedField]:
     width=max((len(r) for r in matrix),default=0)
     first=[v for v in matrix[0] if v not in (None,"")]
     rule="header_row"
-    if width == 2 and len(matrix)>=2 and sum(len([v for v in row if v not in (None,"")])>=2 for row in matrix)>=2:
+    first_row_looks_like_two_headers = False
+    if width == 2 and len(matrix[0]) >= 2:
+        mapped_headers = []
+        for value in matrix[0][:2]:
+            cleaned, _ = _clean(value)
+            mapped_headers.append(_is_configured_field(cleaned, config_dir))
+        first_row_looks_like_two_headers = all(mapped_headers)
+    if width == 2 and not first_row_looks_like_two_headers and len(matrix)>=2 and sum(len([v for v in row if v not in (None,"")])>=2 for row in matrix)>=2:
         rule="key_value"
     elif len(matrix)>=3 and all(len(r)>0 for r in matrix) and sum(isinstance(r[0],str) for r in matrix[1:])>=2:
         rule="vertical_record" if len(first)<=2 else "header_row"

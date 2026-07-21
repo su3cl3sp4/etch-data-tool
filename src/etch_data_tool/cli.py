@@ -1,10 +1,10 @@
 from __future__ import annotations
 from pathlib import Path
 import argparse, json, sqlite3
-from .database import import_result
 from .analysis import apply_review, export_review
 from .generate_samples import generate_samples
 from .pipeline import inspect_directory
+from .import_service import import_directory
 from .reports import export_tcad, write_reports
 
 def build_parser() -> argparse.ArgumentParser:
@@ -30,10 +30,10 @@ def main(argv: list[str]|None=None) -> int:
         print(export_review(args.database,args.output,args.text)); return 0
     if args.command=="apply-review":
         print(json.dumps(apply_review(args.database,args.input,args.reviewer),ensure_ascii=False,indent=2)); return 0
+    if args.command=="import":
+        result,report=import_directory(args.input,args.database); write_reports(result,args.output,report); print(json.dumps(report,indent=2)); return 0
     result=inspect_directory(args.input)
     if args.command=="inspect": write_reports(result,args.output); print(f"inspected {len(result['files'])} files"); return 0
-    if args.command=="import":
-        report=import_result(result,args.database,args.input); write_reports(result,args.output,report); print(json.dumps(report,indent=2)); return 0
     if args.command=="export-tcad": export_tcad(result,args.output); print(f"exported TCAD preprocessing records to {args.output}"); return 0
     return 2
 
