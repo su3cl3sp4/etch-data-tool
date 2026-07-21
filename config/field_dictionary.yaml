@@ -9,19 +9,18 @@ fields:
   chamber_id: {aliases: [Chamber, Chamber ID, 腔體]}
   step_name: {aliases: [Step, Step Name, 步驟]}
   gas_name: {aliases: [Gas, Gas Name, 假氣體]}
-  gas_flow: {aliases: [Gas Flow, Flow, 流量]}
-  chamber_pressure: {aliases: [Pressure, Chamber Pressure, Press, 壓力]}
-  source_power: {aliases: [Source Power, RF Power, TCP Power]}
-  bias_power: {aliases: [Bias Power, Bottom Power]}
-  process_time: {aliases: [Process Time, Etch Time, Time, 時間]}
-  temperature: {aliases: [Temperature, Temp, 溫度]}
-  via_depth: {aliases: [Via Depth, Depth, 深度]}
-  top_cd: {aliases: [Top CD, Top Width, 頂部寬度]}
-  middle_cd: {aliases: [Middle CD, Mid CD, 中間寬度]}
-  bottom_cd: {aliases: [Bottom CD, Bottom Width, 底部寬度]}
-  taper_angle: {aliases: [Taper Angle, Profile Angle, 角度]}
-  etch_rate: {aliases: [Etch Rate, Rate]}
-  uniformity: {aliases: [Uniformity, 均勻度]}
-  selectivity: {aliases: [Selectivity, 選擇比]}
+  gas_flow: {aliases: [Gas Flow, Flow, 流量], expected_type: number}
+  chamber_pressure: {aliases: [Pressure, Chamber Pressure, Press, 壓力], expected_type: number}
+  source_power: {aliases: [Source Power, RF Power, TCP Power], expected_type: number}
+  bias_power: {aliases: [Bias Power, Bottom Power], expected_type: number}
+  process_time: {aliases: [Process Time, Etch Time, Time, 時間], expected_type: number}
+  temperature: {aliases: [Temperature, Temp, 溫度], expected_type: number}
+  via_depth: {aliases: [Via Depth, Depth, 深度], expected_type: number}
+  top_cd: {aliases: [Top CD, Top Width, 頂部寬度], expected_type: number}
+  middle_cd: {aliases: [Middle CD, Mid CD, 中間寬度], expected_type: number}
+  bottom_cd: {aliases: [Bottom CD, Bottom Width, 底部寬度], expected_type: number}
+  taper_angle: {aliases: [Taper Angle, Profile Angle, 角度], expected_type: number}
+  etch_rate: {aliases: [Etch Rate, Rate], expected_type: number}
+  uniformity: {aliases: [Uniformity, 均勻度], expected_type: number}
+  selectivity: {aliases: [Selectivity, 選擇比], expected_type: number}
   engineer_comment: {aliases: [Comment, Remark, Engineer Comment, 備註]}
-
