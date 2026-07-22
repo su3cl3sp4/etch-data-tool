@@ -96,7 +96,12 @@ def inspect_directory(
             relative_path = str(path.relative_to(input_dir))
             profile = profile_sheet(path.name, sheet)
             blocks = detect_blocks(
-                path.name, sheet["name"], sheet["matrix"], sheet["images"], config_dir
+                path.name,
+                sheet["name"],
+                sheet["matrix"],
+                sheet["images"],
+                config_dir,
+                sheet["merged_ranges"],
             )
             profile.likely_block_count = len(blocks)
             profile_record = asdict(profile)

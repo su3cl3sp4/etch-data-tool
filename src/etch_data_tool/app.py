@@ -3,19 +3,24 @@ from __future__ import annotations
 from pathlib import Path
 import json
 import tempfile
+from typing import cast
 
 import pandas as pd
 import streamlit as st
 
 from etch_data_tool.analysis import (
     apply_review,
-    available_variables,
+    display_field_name,
     export_review,
+    field_matches_text,
     pivot_records,
     query_fields,
+    recipe_steps_for_block,
+    variable_statistics,
 )
 from etch_data_tool.database import connect_database, initialize_database
 from etch_data_tool.import_service import import_directory
+from etch_data_tool.source_grid import source_window, style_source_window
 
 
 def _count(database: Path, table: str) -> int:
@@ -33,11 +38,68 @@ def _record_key(record: dict[str, object]) -> tuple[object, ...]:
         record["sheet_name"],
         record["block_key"],
         record["source_row"],
+        record.get("node_type"),
+        record.get("node_label"),
     )
 
 
 def _record_label(key: tuple[object, ...]) -> str:
+    if len(key) >= 7 and key[5] == "recipe_step":
+        return f"{key[0]}  ›  {key[2]}  ›  {key[6]}（第 {key[4]} 列）"
     return f"{key[0]}  ›  {key[2]}  ›  第 {key[4]} 列"
+
+
+def _preview_value(value: object, maximum: int = 180) -> str:
+    text = str(value or "").replace("\r\n", "\n").strip()
+    return text if len(text) <= maximum else f"{text[: maximum - 1]}…"
+
+
+def _render_step_card(step: dict[str, object]) -> None:
+    fields = cast(list[dict[str, object]], step.get("fields") or [])
+    with st.container(border=True):
+        st.markdown(f"#### {step.get('node_label') or '未命名步驟'}")
+        st.caption(f"原始 Excel 第 {step.get('source_row')} 列")
+        dimensions = [
+            field
+            for field in fields
+            if field.get("field_role") == "dimension"
+            and field.get("normalized_field_name") != "step_name"
+            and field.get("raw_value") not in (None, "", "None")
+        ]
+        if dimensions:
+            st.caption(
+                " ｜ ".join(
+                    f"{display_field_name(field)}：{field['raw_value']}" for field in dimensions
+                )
+            )
+        notes = [
+            field
+            for field in fields
+            if field.get("field_role") == "note"
+            and field.get("raw_value") not in (None, "", "None")
+        ]
+        for field in notes:
+            st.markdown(f"**{display_field_name(field)}**")
+            st.write(str(field["raw_value"]))
+        measurements = [
+            field
+            for field in fields
+            if field.get("field_role") == "measure"
+            and field.get("raw_value") not in (None, "", "None")
+        ]
+        if measurements:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            display_field_name(field): field["normalized_value"]
+                            for field in measurements
+                        }
+                    ]
+                ),
+                width="stretch",
+                hide_index=True,
+            )
 
 
 def _search_page(database: Path) -> None:
@@ -46,20 +108,22 @@ def _search_page(database: Path) -> None:
         "想找什麼？",
         placeholder="例如：N2、H2、Recipe 名稱、站點、量測名稱或結論文字",
     )
-    variables: list[str] | None = None
-    processes: list[str] | None = None
-    with st.expander("更多篩選條件"):
-        variable_options = available_variables(database)
-        variables = st.multiselect("只顯示這些變數", variable_options) or None
-        processes = st.multiselect("製程分類", ["FTV", "VB", "Unknown"]) or None
-    records = query_fields(database, text=text, variables=variables, process_classes=processes)
-    if not records:
-        st.info("目前沒有符合的資料。可嘗試縮短關鍵字或取消篩選條件。")
+    if not text.strip():
+        st.info("輸入一個變數、分類、站點或文字；結果只會顯示真正命中的欄位。")
         return
-    keys = list(dict.fromkeys(_record_key(record) for record in records))
-    st.success(f"找到 {len(keys)} 筆相關來源列，共 {len(records)} 個欄位值。")
+    processes: list[str] | None = None
+    with st.expander("縮小製程範圍（通常不需要）"):
+        processes = st.multiselect("製程分類", ["FTV", "VB", "Unknown"]) or None
+    records = query_fields(database, text=text, process_classes=processes)
+    if not records:
+        st.info("目前沒有符合的資料。可嘗試縮短關鍵字或取消製程篩選。")
+        return
+    matched = [record for record in records if field_matches_text(record, text)]
+    keys = list(dict.fromkeys(_record_key(record) for record in matched))
+    st.success(f"找到 {len(keys)} 筆來源列、{len(matched)} 個直接符合的儲存格。")
     selected_key = st.selectbox("選擇一筆資料查看", keys, format_func=_record_label)
     selected = [record for record in records if _record_key(record) == selected_key]
+    selected_matches = [record for record in selected if field_matches_text(record, text)]
     first = selected[0]
     source_path = Path(str(first.get("input_path") or "")) / str(first["relative_path"])
     st.subheader("原始位置")
@@ -67,21 +131,63 @@ def _search_page(database: Path) -> None:
     c1.text_input("原始 Excel", str(source_path), disabled=True)
     c2.text_input("工作表", str(first["sheet_name"]), disabled=True)
     c3.text_input("資料列", str(first["source_row"]), disabled=True)
-    st.subheader("同一筆資料的相關變數")
+    st.subheader("真正符合搜尋的欄位")
     display = pd.DataFrame(
         [
             {
-                "變數": item["normalized_field_name"],
-                "原始欄名": item["raw_field_name"],
-                "值": item["normalized_value"],
+                "欄位": display_field_name(item),
+                "值": _preview_value(item["normalized_value"]),
                 "單位": item["normalized_unit"],
                 "原始儲存格": item["cell_coordinate"],
-                "狀態": "已確認" if item["review_status"] == "approved" else "待確認",
+                "資料角色": "量測數值" if item.get("field_role") == "measure" else "分類／說明",
             }
-            for item in selected
+            for item in selected_matches
         ]
     )
     st.dataframe(display, width="stretch", hide_index=True)
+    if first.get("node_type") == "recipe_step":
+        st.subheader("步驟內容")
+        _render_step_card(
+            {
+                "node_label": first.get("node_label"),
+                "source_row": first.get("source_row"),
+                "fields": selected,
+            }
+        )
+        steps = recipe_steps_for_block(
+            database,
+            str(first["relative_path"]),
+            int(first["version_number"]),
+            str(first["sheet_name"]),
+            str(first["block_key"]),
+        )
+        if len(steps) > 1:
+            with st.expander(f"查看同一流程的全部 {len(steps)} 個步驟"):
+                for step in steps:
+                    _render_step_card(step)
+    st.subheader("原始 Excel 網格")
+    try:
+        window = source_window(
+            source_path=source_path,
+            sheet_name=str(first["sheet_name"]),
+            source_row=int(first["source_row"]),
+            focus_cells=[str(item["cell_coordinate"]) for item in selected_matches],
+            block_start_row=int(first["block_start_row"]),
+            block_end_row=int(first["block_end_row"]),
+            block_start_column=int(first["block_start_column"]),
+            block_end_column=int(first["block_end_column"]),
+        )
+        st.dataframe(style_source_window(window), width="stretch")
+        st.caption(f"黃色是直接符合的儲存格。{window.note}")
+    except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+        st.warning(f"目前無法開啟原始 Excel 網格：{exc}")
+        horizontal = {
+            display_field_name(item): item["normalized_value"]
+            for item in selected
+            if item.get("field_role") == "measure"
+        }
+        if horizontal:
+            st.dataframe(pd.DataFrame([horizontal]), width="stretch", hide_index=True)
     with st.expander("進階技術資訊"):
         st.json(
             {
@@ -98,37 +204,53 @@ def _search_page(database: Path) -> None:
 def _relationship_page(database: Path) -> None:
     st.header("比較變數關係與趨勢")
     keyword = st.text_input("先限定一個情境（可留空）", placeholder="例如 N2 或某個站點")
-    options = available_variables(database)
-    selected = st.multiselect("選擇要比較的變數", options)
-    if len(selected) < 2:
-        st.info("請至少選擇兩個變數。")
+    x_stats = variable_statistics(database, text=keyword, numeric_only=True)
+    if not x_stats:
+        st.info("目前情境中沒有可作圖的數值欄位。")
         return
-    records = query_fields(database, text=keyword, variables=selected)
-    frame = pd.DataFrame(pivot_records(records))
-    if frame.empty:
-        st.info("這些變數目前沒有可共同比較的來源列。")
-        return
-    numeric = [
-        name for name in selected
-        if name in frame and pd.to_numeric(frame[name], errors="coerce").notna().sum() >= 2
+    x_counts = {item["name"]: item["record_count"] for item in x_stats}
+    x = st.selectbox(
+        "橫軸（X）",
+        list(x_counts),
+        format_func=lambda name: f"{name}（{x_counts[name]} 筆）",
+    )
+    y_stats = [
+        item
+        for item in variable_statistics(
+            database, text=keyword, numeric_only=True, cooccurs_with=x
+        )
+        if item["name"] != x
     ]
+    if not y_stats:
+        st.info("這個橫軸目前沒有可共同比較的其他數值欄位。")
+        return
+    y_counts = {item["name"]: item["record_count"] for item in y_stats}
+    y = st.selectbox(
+        "縱軸（Y）",
+        list(y_counts),
+        format_func=lambda name: f"{name}（與 X 同列 {y_counts[name]} 筆）",
+    )
+    selected = [x, y]
+    records = query_fields(database, text=keyword, variables=selected)
+    frame = pd.DataFrame(pivot_records(records, required_variables=selected))
+    if frame.empty:
+        st.info("這兩個欄位目前沒有實際交集。")
+        return
+    chart = frame.copy()
+    chart[x] = pd.to_numeric(chart[x], errors="coerce")
+    chart[y] = pd.to_numeric(chart[y], errors="coerce")
+    chart = chart.dropna(subset=[x, y])
+    st.success(f"找到 {len(chart)} 筆 X／Y 都有數值的交集資料。")
     st.dataframe(
         frame[[name for name in ["source_file", "sheet_name", "source_row", *selected]
                if name in frame]],
         width="stretch",
         hide_index=True,
     )
-    if len(numeric) < 2:
-        st.warning("至少需要兩個具有兩筆以上數值的變數才能畫圖；文字與錯誤值仍保留在表格中。")
+    if len(chart) < 2:
+        st.warning("交集少於兩筆，先顯示資料表；至少兩筆才能判讀趨勢。")
         return
-    c1, c2, c3 = st.columns(3)
-    x = c1.selectbox("X 軸", numeric)
-    y = c2.selectbox("Y 軸", numeric, index=1)
-    chart_type = c3.selectbox("圖表", ["散佈圖", "折線趨勢"])
-    chart = frame.copy()
-    chart[x] = pd.to_numeric(chart[x], errors="coerce")
-    chart[y] = pd.to_numeric(chart[y], errors="coerce")
-    chart = chart.dropna(subset=[x, y])
+    chart_type = st.radio("圖表", ["散佈圖", "折線趨勢"], horizontal=True)
     if chart_type == "散佈圖":
         st.scatter_chart(chart, x=x, y=y, color="process_class")
     else:

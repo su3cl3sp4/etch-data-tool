@@ -5,8 +5,9 @@
 - [ ] 執行 `git status`，確認只有預期內容。
 - [ ] 搜尋 `.env`、token、password、家用絕對路徑與真實公司資料。
 - [ ] 確認 sample/output/database 未被追蹤。
-- [ ] 在 GitHub 建立 **Private** repository。
-- [ ] `git remote add origin <private-repository-url>`
-- [ ] `git push -u origin codex/overnight-excel-etl-prototype`
+- [ ] 確認 `git remote -v` 指向正確的 **Private** repository。
+- [ ] `git add .` 後再次檢查 `git status`，不可包含真實 Excel、SQLite 或 output。
+- [ ] `git commit -m "Add step-based recipe search and display"`
+- [ ] `git pull --rebase origin main`
+- [ ] `git push origin main`
 - [ ] 不要將 Repository 改為 Public。
-

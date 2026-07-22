@@ -11,6 +11,7 @@ import sqlite3
 from .database import connect_database, initialize_database
 
 CELL_ROW = re.compile(r"[A-Z]+(\d+)$")
+MEANINGFUL_NAME = re.compile(r"[A-Za-z\u4e00-\u9fff]")
 
 
 def _source_row(coordinate: Any) -> int | None:
@@ -18,14 +19,81 @@ def _source_row(coordinate: Any) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _meaningful_variable_name(name: Any) -> bool:
+    text = str(name or "").strip()
+    return bool(text and not text.startswith("unnamed_column_") and MEANINGFUL_NAME.search(text))
+
+
+def _search_pattern(text: str) -> str:
+    """Match ASCII words at token boundaries while keeping natural CJK substring search."""
+    token = text.strip()
+    if re.fullmatch(r"[A-Za-z0-9]+(?:[ _\-/]+[A-Za-z0-9]+)*", token):
+        pieces = [re.escape(piece) for piece in re.split(r"[ _\-/]+", token) if piece]
+        joined = r"[^A-Za-z0-9]+".join(pieces)
+        return rf"(?<![A-Za-z0-9]){joined}(?![A-Za-z0-9])"
+    return re.escape(token)
+
+
 def available_variables(database: Path) -> list[str]:
-    """List normalized variables available for filtering and analysis."""
+    """List human-meaningful normalized variables available for filtering."""
     initialize_database(database)
     with connect_database(database, readonly=True) as connection:
         return [row[0] for row in connection.execute(
             "SELECT DISTINCT normalized_field_name FROM extracted_fields "
             "WHERE normalized_field_name IS NOT NULL ORDER BY normalized_field_name"
-        )]
+        ) if _meaningful_variable_name(row[0])]
+
+
+def variable_statistics(
+    database: Path,
+    text: str = "",
+    numeric_only: bool = True,
+    cooccurs_with: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return only variables that occur in the current context, with real record counts."""
+    initialize_database(database)
+    sql = """
+    SELECT ef.normalized_field_name AS name,
+           COUNT(DISTINCT ef.node_id) AS record_count,
+           SUM(CASE WHEN ef.data_type IN ('number','number_text') THEN 1 ELSE 0 END) AS numeric_count
+    FROM extracted_fields ef
+    WHERE ef.node_id IS NOT NULL AND ef.normalized_field_name IS NOT NULL
+    """
+    params: list[Any] = []
+    if numeric_only:
+        sql += """
+        AND (
+          ef.field_role='measure'
+          OR (COALESCE(ef.field_role,'unknown')='unknown'
+              AND ef.data_type IN ('number','number_text'))
+        )
+        AND ef.data_type IN ('number','number_text')
+        """
+    if text:
+        sql += """
+        AND ef.node_id IN (
+          SELECT DISTINCT node_id FROM extracted_fields
+          WHERE node_id IS NOT NULL
+            AND (raw_field_name REGEXP ? OR raw_value REGEXP ?
+                 OR normalized_field_name REGEXP ? OR normalized_value REGEXP ?)
+        )
+        """
+        pattern = _search_pattern(text)
+        params.extend([pattern, pattern, pattern, pattern])
+    if cooccurs_with:
+        sql += """
+        AND ef.node_id IN (
+          SELECT DISTINCT node_id FROM extracted_fields
+          WHERE node_id IS NOT NULL AND normalized_field_name=?
+            AND data_type IN ('number','number_text')
+        )
+        """
+        params.append(cooccurs_with)
+    sql += " GROUP BY ef.normalized_field_name ORDER BY record_count DESC, name"
+    with connect_database(database, readonly=True) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = [dict(row) for row in connection.execute(sql, params)]
+    return [row for row in rows if _meaningful_variable_name(row["name"])]
 
 
 def query_fields(
@@ -41,10 +109,15 @@ def query_fields(
     SELECT ef.id, sf.file_name, sf.relative_path, ir.input_path,
            wv.sha256, wv.version_number,
            sh.sheet_name, db.block_key, db.predicted_type, pc.process_class,
+           db.start_row AS block_start_row, db.end_row AS block_end_row,
+           db.start_column AS block_start_column, db.end_column AS block_end_column,
            ef.raw_field_name, ef.normalized_field_name, ef.raw_value,
            ef.normalized_value, ef.normalized_unit, ef.data_type,
-           ef.cell_coordinate, ef.confidence, ef.review_status,
-           dn.id AS node_id, dn.source_row, dn.hierarchy_level
+           ef.field_role, ef.cell_coordinate, ef.value_origin_coordinate,
+           ef.confidence, ef.review_status,
+           dn.id AS node_id, dn.parent_node_id, dn.node_type, dn.label AS node_label,
+           dn.flexible_json AS node_details_json,
+           COALESCE(dn.source_row,ef.source_row) AS source_row, dn.hierarchy_level
     FROM extracted_fields ef
     JOIN detected_blocks db ON db.id=ef.block_id
     JOIN sheets sh ON sh.id=db.sheet_id
@@ -72,11 +145,12 @@ def query_fields(
             AND ef.node_id IN (
               SELECT DISTINCT node_id FROM extracted_fields
               WHERE node_id IS NOT NULL
-                AND (raw_field_name LIKE ? OR raw_value LIKE ? OR normalized_field_name LIKE ?)
+                AND (raw_field_name REGEXP ? OR raw_value REGEXP ?
+                     OR normalized_field_name REGEXP ? OR normalized_value REGEXP ?)
             )
             """
-            token = f"%{text}%"
-            params.extend([token, token, token])
+            pattern = _search_pattern(text)
+            params.extend([pattern, pattern, pattern, pattern])
         if variables:
             sql += f" AND ef.normalized_field_name IN ({','.join('?' for _ in variables)})"
             params.extend(variables)
@@ -86,12 +160,12 @@ def query_fields(
             params.append(limit)
         records = [dict(row) for row in connection.execute(sql, params)]
     if text and has_legacy_rows:
-        token = text.casefold()
+        pattern = _search_pattern(text)
         matched_rows = set()
         for record in records:
             haystack = " ".join(str(record.get(key, "")) for key in
                                 ("raw_field_name", "raw_value", "normalized_field_name")).casefold()
-            if token in haystack:
+            if re.search(pattern, haystack, re.IGNORECASE):
                 matched_rows.add((record["relative_path"], record["version_number"],
                                   record["sheet_name"], record["block_key"],
                                   record["source_row"] or _source_row(record["cell_coordinate"])))
@@ -104,7 +178,95 @@ def query_fields(
     return records[:limit]
 
 
-def pivot_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def recipe_steps_for_block(
+    database: Path,
+    relative_path: str,
+    version_number: int,
+    sheet_name: str,
+    block_key: str,
+) -> list[dict[str, Any]]:
+    """Return all ordered step nodes and their complete fields for one source block."""
+    initialize_database(database)
+    sql = """
+    SELECT dn.id AS node_id, dn.label AS node_label, dn.source_row,
+           dn.flexible_json AS node_details_json,
+           ef.raw_field_name, ef.normalized_field_name, ef.raw_value,
+           ef.normalized_value, ef.normalized_unit, ef.data_type, ef.field_role,
+           ef.cell_coordinate, ef.value_origin_coordinate
+    FROM data_nodes dn
+    JOIN detected_blocks db ON db.id=dn.block_id
+    JOIN sheets sh ON sh.id=db.sheet_id
+    JOIN workbook_versions wv ON wv.id=sh.workbook_version_id
+    JOIN source_files sf ON sf.id=wv.source_file_id
+    JOIN extracted_fields ef ON ef.node_id=dn.id
+    WHERE dn.node_type='recipe_step' AND sf.relative_path=? AND wv.version_number=?
+      AND sh.sheet_name=? AND db.block_key=?
+    ORDER BY dn.source_row, ef.cell_coordinate
+    """
+    with connect_database(database, readonly=True) as connection:
+        connection.row_factory = sqlite3.Row
+        records = [
+            dict(row)
+            for row in connection.execute(
+                sql, (relative_path, version_number, sheet_name, block_key)
+            )
+        ]
+    grouped: dict[int, dict[str, Any]] = {}
+    for record in records:
+        node_id = int(record["node_id"])
+        step = grouped.setdefault(
+            node_id,
+            {
+                "node_id": node_id,
+                "node_label": record["node_label"],
+                "source_row": record["source_row"],
+                "details": json.loads(record["node_details_json"] or "{}"),
+                "fields": [],
+            },
+        )
+        step["fields"].append(
+            {
+                key: record[key]
+                for key in (
+                    "raw_field_name",
+                    "normalized_field_name",
+                    "raw_value",
+                    "normalized_value",
+                    "normalized_unit",
+                    "data_type",
+                    "field_role",
+                    "cell_coordinate",
+                    "value_origin_coordinate",
+                )
+            }
+        )
+    return list(grouped.values())
+
+
+def field_matches_text(record: dict[str, Any], text: str) -> bool:
+    """Return whether this exact field, rather than merely a sibling, matched a search."""
+    if not text:
+        return True
+    pattern = _search_pattern(text)
+    return any(
+        re.search(pattern, str(record.get(key, "")), re.IGNORECASE) is not None
+        for key in ("raw_field_name", "raw_value", "normalized_field_name", "normalized_value")
+    )
+
+
+def display_field_name(record: dict[str, Any]) -> str:
+    """Give blank hierarchy columns a readable label without inventing process meaning."""
+    raw_name = str(record.get("raw_field_name") or "")
+    if raw_name.startswith("unnamed_column_") and record.get("field_role") == "dimension":
+        coordinate = str(record.get("cell_coordinate") or "")
+        column = re.match(r"[A-Z]+", coordinate)
+        return f"分類欄 {column.group(0) if column else raw_name.rsplit('_', 1)[-1]}"
+    return str(record.get("normalized_field_name") or raw_name)
+
+
+def pivot_records(
+    records: list[dict[str, Any]], required_variables: list[str] | None = None
+) -> list[dict[str, Any]]:
     """Pivot long fields into source-row records for multivariable comparisons."""
     grouped: dict[tuple[Any, ...], dict[str, Any]] = defaultdict(dict)
     for record in records:
@@ -127,7 +289,10 @@ def pivot_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 suffix += 1
             name = f"{name}__{suffix}"
         target[name] = value
-    return list(grouped.values())
+    rows = list(grouped.values())
+    if required_variables:
+        rows = [row for row in rows if all(name in row for name in required_variables)]
+    return rows
 
 
 def export_review(database: Path, output: Path, text: str = "") -> Path:

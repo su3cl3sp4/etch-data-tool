@@ -45,6 +45,7 @@ class Block:
     classification_reason: str = ""
     near_image: bool = False
     requires_review: bool = False
+    merged_ranges: list[str] = field(default_factory=list)
 
 @dataclass
 class ExtractedField:
@@ -55,14 +56,16 @@ class ExtractedField:
     raw_unit: str | None
     normalized_unit: str | None
     data_type: str
+    field_role: str
     file_name: str
     sheet_name: str
     block_id: str
     cell_coordinate: str
+    value_origin_coordinate: str
+    source_row: int
     extraction_rule: str
     confidence_score: float
     review_status: str
 
 def rows(items: list[Any]) -> list[dict[str, Any]]:
     return [asdict(item) for item in items]
-

@@ -3,13 +3,21 @@ import csv, hashlib, json, sqlite3
 from openpyxl import load_workbook
 from etch_data_tool.blocks import detect_blocks
 from etch_data_tool.database import connect_database, import_result
-from etch_data_tool.analysis import apply_review, export_review, pivot_records, query_fields
+from etch_data_tool.analysis import (
+    apply_review,
+    export_review,
+    pivot_records,
+    query_fields,
+    recipe_steps_for_block,
+    variable_statistics,
+)
 from etch_data_tool.extract import extract_fields
 from etch_data_tool.generate_samples import generate_samples
 from etch_data_tool.pipeline import inspect_directory
 from etch_data_tool.import_service import import_directory
 from etch_data_tool.reader import file_hash, read_workbook
 from etch_data_tool.reports import export_tcad, write_reports
+from etch_data_tool.source_grid import source_window
 
 def test_generate_required_synthetic_cases(tmp_path):
     made=generate_samples(tmp_path); assert len(made)>=25
@@ -27,7 +35,7 @@ def test_multi_block_detection(tmp_path):
 def test_key_value_and_header_extraction(tmp_path):
     generate_samples(tmp_path); result=inspect_directory(tmp_path)
     rules={f["extraction_rule"] for f in result["fields"]}
-    assert "key_value" in rules and "header_row" in rules
+    assert "key_value" in rules and ({"header_row", "hierarchical_table"} & rules)
     assert all(f["cell_coordinate"] for f in result["fields"])
 
 def test_process_classification_and_unknown(tmp_path):
@@ -83,7 +91,87 @@ def test_leading_blank_header_is_not_treated_as_multilevel(tmp_path):
     result=inspect_directory(data); fields=result["fields"]
     assert any(f["raw_field_name"]=="unnamed_column_1" and f["raw_value"]=="sample-a" for f in fields)
     assert any(f["raw_field_name"]=="qwa" and f["raw_value"]==6 and f["cell_coordinate"]=="B2" for f in fields)
-    assert all(f["extraction_rule"]=="header_row" for f in fields)
+    assert all(f["extraction_rule"]!="multi_level_header" for f in fields)
+
+def test_merged_hierarchy_is_not_mistaken_for_variable_names(tmp_path):
+    from openpyxl import Workbook
+    data=tmp_path/"data"; data.mkdir(); workbook=Workbook(); sheet=workbook.active; sheet.title="Hierarchy"
+    for column,name in enumerate(["國","英","數","自","社"],4): sheet.cell(1,column,name)
+    sheet.merge_cells("A2:A7"); sheet["A2"]="一年級"
+    sheet.merge_cells("B2:B4"); sheet["B2"]="A班"
+    sheet.merge_cells("B5:B7"); sheet["B5"]="B班"
+    for row in range(2,8):
+        sheet.cell(row,3,f"{row-1}號")
+        for column in range(4,9): sheet.cell(row,column,(row-2)*5+column-3)
+    path=data/"hierarchy.xlsx"; workbook.save(path)
+    result=inspect_directory(data); fields=result["fields"]
+    assert not any(field["raw_field_name"] in {"一年級","A班","B班"} for field in fields)
+    assert {field["raw_field_name"] for field in fields if field["field_role"]=="measure"}=={"國","英","數","自","社"}
+    class_at_row_6=next(field for field in fields if field["cell_coordinate"]=="B6")
+    assert class_at_row_6["raw_field_name"]=="unnamed_column_2"
+    assert class_at_row_6["raw_value"]=="B班" and class_at_row_6["field_role"]=="dimension"
+    assert class_at_row_6["value_origin_coordinate"]=="B5"
+
+def test_relationship_options_only_show_numeric_cooccurring_variables(tmp_path):
+    from openpyxl import Workbook
+    data=tmp_path/"data"; data.mkdir(); workbook=Workbook(); sheet=workbook.active
+    sheet.append([None,None,"樣品","X量測","Y量測"])
+    sheet.append(["第一層","A班","S1",1,10])
+    sheet.append(["第一層","B班","S2",2,20])
+    path=data/"relations.xlsx"; workbook.save(path)
+    database=tmp_path/"relations.db"; import_result(inspect_directory(data),database,data)
+    all_options={item["name"] for item in variable_statistics(database,numeric_only=True)}
+    y_options={item["name"] for item in variable_statistics(database,numeric_only=True,cooccurs_with="x量測")}
+    assert all_options=={"x量測","y量測"}
+    assert y_options=={"x量測","y量測"}
+    records=query_fields(database,variables=["x量測","y量測"])
+    assert len(pivot_records(records,required_variables=["x量測","y量測"]))==2
+
+def test_source_window_keeps_excel_grid_orientation_and_merged_context(tmp_path):
+    from openpyxl import Workbook
+    workbook=Workbook(); sheet=workbook.active; sheet.title="Grid"
+    sheet.append([None,None,"樣品","X","Y"])
+    sheet.merge_cells("A2:A4"); sheet["A2"]="第一層"
+    sheet.merge_cells("B2:B3"); sheet["B2"]="A班"; sheet["B4"]="B班"
+    for row in range(2,5): sheet.cell(row,3,f"S{row-1}"); sheet.cell(row,4,row); sheet.cell(row,5,row*10)
+    path=tmp_path/"grid.xlsx"; workbook.save(path)
+    window=source_window(path,"Grid",3,["D3"],1,4,1,5)
+    assert list(window.frame.columns)==["A","B","C","D","E"]
+    assert window.frame.loc[3,"A"]=="第一層" and window.frame.loc[3,"B"]=="A班"
+    assert window.frame.loc[3,"D"]==3 and "D3" in window.focus_cells
+
+def test_step_recipe_preserves_long_text_and_builds_ordered_step_nodes(tmp_path):
+    data=tmp_path/"data"; generate_samples(data)
+    result=inspect_directory(data)
+    fields=[field for field in result["fields"] if field["file_name"]=="step_recipe_long_text.xlsx"]
+    instruction=next(field for field in fields if field["cell_coordinate"]=="C5")
+    assert instruction["field_role"]=="note"
+    assert "synthetic surface indicator becomes amber" in instruction["raw_value"]
+    assert "\n" in instruction["raw_value"]
+    assert any(field["normalized_field_name"]=="process_time" and field["field_role"]=="measure" for field in fields)
+
+    database=tmp_path/"steps.db"; import_result(result,database,data)
+    records=query_fields(database,text="amber")
+    assert {record["file_name"] for record in records}=={"step_recipe_long_text.xlsx"}
+    matched=[record for record in records if "amber" in str(record["raw_value"])]
+    assert len(matched)==2 and {record["node_id"] for record in matched}=={matched[0]["node_id"]}
+    assert matched[0]["node_type"]=="recipe_step"
+    assert matched[0]["node_label"]=="Step 2" and matched[0]["hierarchy_level"]==2
+    assert matched[0]["parent_node_id"] is not None
+    assert {record["normalized_field_name"] for record in records}>={"recipe_id","step_name","step_instruction","process_time"}
+
+    first=records[0]
+    steps=recipe_steps_for_block(
+        database,first["relative_path"],first["version_number"],first["sheet_name"],first["block_key"]
+    )
+    assert [step["node_label"] for step in steps]==["Step 1","Step 2","Step 3","Step 4"]
+    assert "amber" in next(
+        field["raw_value"]
+        for field in steps[1]["fields"]
+        if field["normalized_field_name"]=="step_instruction"
+    )
+    numeric={item["name"] for item in variable_statistics(database,text="amber",numeric_only=True)}
+    assert numeric=={"process_time"}
 
 def test_search_returns_sibling_variables_and_review_round_trip(tmp_path):
     from openpyxl import Workbook

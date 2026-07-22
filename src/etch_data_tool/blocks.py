@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing import Any
+from openpyxl.utils.cell import range_boundaries
 from .config import load_yaml
 from .models import Block, ImageInfo
 
@@ -30,7 +31,14 @@ def _classify(matrix: list[list[Any]], title: str, config_dir=None) -> tuple[str
     best = max(matches, key=lambda item: len(item[1]))
     return best[0], min(.95, .55 + .1 * len(best[1])), best[1], "configured keyword match"
 
-def detect_blocks(file_name: str, sheet_name: str, matrix: list[list[Any]], images: list[ImageInfo], config_dir=None) -> list[Block]:
+def detect_blocks(
+    file_name: str,
+    sheet_name: str,
+    matrix: list[list[Any]],
+    images: list[ImageInfo],
+    config_dir=None,
+    merged_ranges: list[str] | None = None,
+) -> list[Block]:
     """Detect non-empty connected regions; unknown regions are retained."""
     blocks = []
     for index, component in enumerate(sorted(_components(matrix), key=lambda x: min(x)), 1):
@@ -40,8 +48,12 @@ def detect_blocks(file_name: str, sheet_name: str, matrix: list[list[Any]], imag
         data = [[matrix[r][c] if r < len(matrix) and c < len(matrix[r]) else None for c in range(c1,c2+1)] for r in range(r1,r2+1)]
         predicted, confidence, matched, reason = _classify(data, sheet_name, config_dir)
         near = any(img.row is not None and r1 <= img.row-1 <= r2+2 and img.column is not None and c1 <= img.column-1 <= c2+2 for img in images)
+        relevant_merges = []
+        for merged_range in merged_ranges or []:
+            min_col, min_row, max_col, max_row = range_boundaries(merged_range)
+            if not (max_row < r1 + 1 or min_row > r2 + 1 or max_col < c1 + 1 or min_col > c2 + 1):
+                relevant_merges.append(merged_range)
         blocks.append(Block(f"{sheet_name}-B{index:03d}",file_name,sheet_name,r1+1,r2+1,c1+1,c2+1,data,
                             "orthogonal_nonempty_connectivity",predicted,confidence,matched,reason,near,
-                            predicted=="unknown" or confidence<.65))
+                            predicted=="unknown" or confidence<.65,relevant_merges))
     return blocks
-

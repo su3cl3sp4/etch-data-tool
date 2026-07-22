@@ -6,7 +6,7 @@ from openpyxl.drawing.image import Image as XLImage
 from PIL import Image, ImageDraw
 
 MARK="SYNTHETIC TEST DATA — NOT REAL PROCESS DATA"
-CASES=["clean_table","multi_sheet","multi_block","key_value_recipe","header_measurement","recipe_measurement_regions","ftv_example","vb_example","unknown_example","ftv_vb_mixed","bilingual","merged_cells","multi_level_header","unit_variants","missing_outliers","synonyms","typos","duplicate_fields","recipe_versions","with_image","free_form","versioned_same_name_v1","versioned_same_name_v2","sparse_research"]
+CASES=["clean_table","multi_sheet","multi_block","key_value_recipe","step_recipe_long_text","header_measurement","recipe_measurement_regions","ftv_example","vb_example","unknown_example","ftv_vb_mixed","bilingual","merged_cells","multi_level_header","unit_variants","missing_outliers","synonyms","typos","duplicate_fields","recipe_versions","with_image","free_form","versioned_same_name_v1","versioned_same_name_v2","sparse_research"]
 
 def _rows(ws, process="Unknown", count=4):
     ws.append([MARK]); ws.append(["Experiment ID","Process Type","Recipe ID","Gas Flow (sccm)","Pressure (mTorr)","Top CD (nm)"])
@@ -22,6 +22,14 @@ def generate_samples(output: Path) -> list[Path]:
             ws.append([MARK]); ws.append(["Recipe ID","FAKE-R1"]); ws.append(["Pressure (mTorr)",22]); ws.append([]); ws.append([]); ws.append(["Experiment ID","Top CD (nm)","Bottom CD (nm)"]); ws.append(["SYN-1",120,140]); ws.append(["SYN-2",125,145])
         elif case=="key_value_recipe":
             for row in [[MARK],["Recipe ID","FAKE-KV"],["Recipe Version","V1"],["Gas Flow (sccm)",33],["Pressure (mTorr)",17]]: ws.append(row)
+        elif case=="step_recipe_long_text":
+            ws.append(["Fictional Multi-step Experiment"])
+            ws.append([MARK])
+            ws.append(["Recipe ID","Step","Instruction","Process Time (s)","Fake Gas","Expected Observation"])
+            ws.append(["FAKE-STEP-01","Step 1","Confirm the fictional chamber is ready.\nRecord the synthetic indicator state before continuing.",12,"Fake Gas Alpha","Indicator remains blue."])
+            ws.append(["FAKE-STEP-01","Step 2","Introduce the fictional input slowly, keep the placeholder valve stable, and wait until the synthetic surface indicator becomes amber.\nDo not interpret this text as a real process instruction.",25,"Fake Gas Beta","Synthetic surface becomes amber without a warning."])
+            ws.append(["FAKE-STEP-01","Step 3","Hold the fictional condition, record the observation, then move to the next step only after the local checklist is complete.",18,"Fake Gas Alpha","Observation is recorded for review."])
+            ws.append(["FAKE-STEP-01","Step 4","Return every fictional control to its neutral test state.\nWrite the final synthetic conclusion in the review field.",9,"None","Sequence is complete."])
         elif case=="ftv_example": _rows(ws,"FTV")
         elif case=="vb_example": _rows(ws,"VB")
         elif case=="ftv_vb_mixed": _rows(ws,"FTV/VB")
@@ -58,4 +66,3 @@ def generate_samples(output: Path) -> list[Path]:
     return made
 
 if __name__=="__main__": generate_samples(Path("sample_data"))
-

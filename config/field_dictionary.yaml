@@ -7,7 +7,9 @@ fields:
   wafer_id: {aliases: [Wafer, Wafer ID, 晶圓編號]}
   tool_id: {aliases: [Tool, Tool ID, 機台]}
   chamber_id: {aliases: [Chamber, Chamber ID, 腔體]}
-  step_name: {aliases: [Step, Step Name, 步驟]}
+  step_name: {aliases: [Step, Step Name, Step No, 步驟, 步驟編號]}
+  step_instruction: {aliases: [Instruction, Procedure, Operation Detail, 步驟說明, 操作內容]}
+  expected_observation: {aliases: [Expected Observation, Expected Result, 預期現象, 預期結果]}
   gas_name: {aliases: [Gas, Gas Name, 假氣體]}
   gas_flow: {aliases: [Gas Flow, Flow, 流量], expected_type: number}
   chamber_pressure: {aliases: [Pressure, Chamber Pressure, Press, 壓力], expected_type: number}

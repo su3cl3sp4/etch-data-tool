@@ -1,4 +1,14 @@
 # Parsing Strategy
 
-Reader 收集值、公式、合併範圍與圖片 metadata。Profiler 計算使用範圍、空白、文字、數字、日期、公式、合併與圖片比例。Block detector 以非空白四向連通性切區塊，再用 YAML 關鍵字分類。Extractor 根據矩陣形狀選擇 Key-Value、Header-Row、Vertical、Multi-level 或 Before/After。所有結果保留來源座標、規則、信心與 review status。
+Reader 收集值、公式、合併範圍與圖片 metadata。Profiler 計算使用範圍、空白、文字、數字、日期、公式、合併與圖片比例。Block detector 以非空白四向連通性切區塊，再用 YAML 關鍵字分類。
 
+Extractor 先判斷 Key-Value 或表格，再只在連續文字列且下一列數值密度明顯增加時使用多層表頭。表頭局部留白不等於多層表頭，因此不會再把第一筆資料當成欄名。表格欄位依內容與字典規則分為：
+
+- `dimension`：分類、識別碼、前方無表頭分類欄。
+- `measure`：高數值密度或字典宣告為數字的量測欄。
+- `note`：較長文字說明。
+- `unknown`：目前證據不足。
+
+垂直合併分類只在合併範圍內向下延續；`cell_coordinate` 保留該資料列的邏輯位置，`value_origin_coordinate` 保留合併值真正所在的左上儲存格。所有結果另保留來源列、解析規則、信心與 review status。
+
+工作表可在表頭前有短標題或說明；解析器會尋找合成資料標記或至少兩個可辨識欄名，再從真正表頭開始。當欄位對應到 `step_name`，或分類值明確符合 `Step 1／步驟 1／階段 1` 時，資料庫將該列建立為 `recipe_step`，但不會依模糊自然語言猜測或切割步驟。

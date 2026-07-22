@@ -10,6 +10,14 @@ import sqlite3
 import time
 
 CELL_ROW = re.compile(r"[A-Z]+(\d+)$")
+STEP_VALUE = re.compile(r"^\s*(?:step|步驟|階段)\s*[-:#：]?\s*([0-9]+(?:\.[0-9]+)*)", re.IGNORECASE)
+
+
+def _regexp(pattern: str, value: Any) -> int:
+    try:
+        return int(re.search(pattern, str(value or ""), re.IGNORECASE) is not None)
+    except re.error:
+        return 0
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS import_runs(
@@ -51,6 +59,7 @@ CREATE TABLE IF NOT EXISTS extracted_fields(
   id INTEGER PRIMARY KEY, block_id INTEGER, node_id INTEGER, raw_field_name TEXT,
   normalized_field_name TEXT, raw_value TEXT, normalized_value TEXT,
   raw_unit TEXT, normalized_unit TEXT, data_type TEXT, cell_coordinate TEXT,
+  value_origin_coordinate TEXT, source_row INTEGER, field_role TEXT,
   extraction_rule TEXT, confidence REAL, review_status TEXT
 );
 CREATE TABLE IF NOT EXISTS measurements(
@@ -90,6 +99,7 @@ CREATE INDEX IF NOT EXISTS idx_nodes_block_row ON data_nodes(block_id, source_ro
 CREATE INDEX IF NOT EXISTS idx_fields_block ON extracted_fields(block_id);
 CREATE INDEX IF NOT EXISTS idx_fields_node ON extracted_fields(node_id);
 CREATE INDEX IF NOT EXISTS idx_fields_name ON extracted_fields(normalized_field_name);
+CREATE INDEX IF NOT EXISTS idx_fields_role_name ON extracted_fields(field_role, normalized_field_name);
 CREATE INDEX IF NOT EXISTS idx_issues_run ON validation_issues(import_run_id, issue_type);
 """
 
@@ -107,6 +117,7 @@ def connect_database(database: Path, readonly: bool = False) -> sqlite3.Connecti
         connection.execute("PRAGMA synchronous=NORMAL")
     connection.execute("PRAGMA foreign_keys=ON")
     connection.execute("PRAGMA busy_timeout=30000")
+    connection.create_function("REGEXP", 2, _regexp, deterministic=True)
     return connection
 
 
@@ -124,6 +135,9 @@ def initialize_database(database: Path) -> None:
         _ensure_column(connection, "import_runs", "status", "TEXT")
         _ensure_column(connection, "workbook_versions", "processing_status", "TEXT")
         _ensure_column(connection, "extracted_fields", "node_id", "INTEGER")
+        _ensure_column(connection, "extracted_fields", "value_origin_coordinate", "TEXT")
+        _ensure_column(connection, "extracted_fields", "source_row", "INTEGER")
+        _ensure_column(connection, "extracted_fields", "field_role", "TEXT DEFAULT 'unknown'")
         _ensure_column(connection, "validation_issues", "severity", "TEXT DEFAULT 'warning'")
         _ensure_column(connection, "validation_issues", "resolved_at", "TEXT")
         connection.executescript(INDEXES)
@@ -143,6 +157,34 @@ def _source_row(coordinate: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _node_metadata(
+    fields: list[dict[str, Any]], source_row: int | None
+) -> tuple[str, str, dict[str, Any]]:
+    """Describe a source row as a generic record or an ordered recipe step."""
+    step_value: Any = None
+    for field in fields:
+        if field.get("normalized_field_name") == "step_name" and field.get("raw_value") not in (
+            None,
+            "",
+        ):
+            step_value = field["raw_value"]
+            break
+    if step_value is None:
+        for field in fields:
+            value = str(field.get("raw_value") or "").strip()
+            if field.get("field_role") == "dimension" and STEP_VALUE.match(value):
+                step_value = value
+                break
+    roles = sorted({str(field.get("field_role") or "unknown") for field in fields})
+    if step_value is None:
+        return "source_row", f"Row {source_row}", {"field_roles": roles}
+    step_text = str(step_value).strip()
+    match = STEP_VALUE.match(step_text)
+    sequence = match.group(1) if match else next(iter(re.findall(r"\d+(?:\.\d+)*", step_text)), None)
+    label = step_text if re.search(r"step|步驟|階段", step_text, re.IGNORECASE) else f"Step {step_text}"
+    return "recipe_step", label, {"field_roles": roles, "sequence": sequence}
+
+
 def import_result(result: dict[str, Any], database: Path, input_path: Path) -> dict[str, Any]:
     """Batch-import one discovery result atomically while readers keep their snapshot."""
     started = time.perf_counter()
@@ -154,6 +196,7 @@ def import_result(result: dict[str, Any], database: Path, input_path: Path) -> d
         "sheets": 0,
         "blocks": 0,
         "fields": 0,
+        "step_nodes": 0,
         "low_confidence": 0,
         "warnings": len(result["issues"]),
     }
@@ -244,30 +287,41 @@ def import_result(result: dict[str, Any], database: Path, input_path: Path) -> d
                         (sheet_id, block["block_id"], block["start_row"], block["end_row"],
                          block["start_column"], block["end_column"], block["predicted_type"],
                          block["confidence_score"], json.dumps(block["matrix"], ensure_ascii=False,
-                                                               default=str), "0.3"),
+                                                               default=str), "0.5"),
                     ).lastrowid
                     report["blocks"] += 1
                     report["low_confidence"] += int(block["requires_review"])
+                    root_node_id = connection.execute(
+                        "INSERT INTO data_nodes(block_id,parent_node_id,hierarchy_level,node_type,"
+                        "label,source_row,source_coordinate,flexible_json) VALUES(?,?,?,?,?,?,?,?)",
+                        (block_id, None, 1, "block", block["block_id"], None,
+                         f"block:{block['block_id']}", json.dumps({"predicted_type": block["predicted_type"]})),
+                    ).lastrowid
                     row_groups: dict[int | None, list[dict[str, Any]]] = defaultdict(list)
                     for field in fields_by_block[(key[0], key[1], block["block_id"])]:
-                        row_groups[_source_row(field["cell_coordinate"])].append(field)
+                        row_groups[field.get("source_row") or _source_row(field["cell_coordinate"])].append(field)
                     for source_row, fields in row_groups.items():
+                        node_type, node_label, node_details = _node_metadata(fields, source_row)
                         node_id = connection.execute(
                             "INSERT INTO data_nodes(block_id,parent_node_id,hierarchy_level,node_type,"
                             "label,source_row,source_coordinate,flexible_json) VALUES(?,?,?,?,?,?,?,?)",
-                            (block_id, None, 1, "source_row", f"Row {source_row}", source_row,
-                             f"row:{source_row}", "{}"),
+                            (block_id, root_node_id, 2, node_type, node_label, source_row,
+                             f"row:{source_row}", json.dumps(node_details, ensure_ascii=False)),
                         ).lastrowid
+                        report["step_nodes"] += int(node_type == "recipe_step")
                         connection.executemany(
                             "INSERT INTO extracted_fields(block_id,node_id,raw_field_name,"
                             "normalized_field_name,raw_value,normalized_value,raw_unit,normalized_unit,"
-                            "data_type,cell_coordinate,extraction_rule,confidence,review_status) "
-                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            "data_type,cell_coordinate,value_origin_coordinate,source_row,field_role,"
+                            "extraction_rule,confidence,review_status) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             [(block_id, node_id, field["raw_field_name"],
                               field["normalized_field_name"], str(field["raw_value"]),
                               str(field["normalized_value"]), field["raw_unit"],
                               field["normalized_unit"], field["data_type"],
-                              field["cell_coordinate"], field["extraction_rule"],
+                              field["cell_coordinate"], field.get("value_origin_coordinate"),
+                              field.get("source_row"), field.get("field_role", "unknown"),
+                              field["extraction_rule"],
                               field["confidence_score"], field["review_status"])
                              for field in fields],
                         )
