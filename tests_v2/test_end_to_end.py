@@ -4,6 +4,7 @@ from openpyxl import load_workbook
 from etch_data_tool.blocks import detect_blocks
 from etch_data_tool.database import connect_database, import_result
 from etch_data_tool.analysis import (
+    apply_inline_edits,
     apply_review,
     export_review,
     pivot_records,
@@ -18,6 +19,7 @@ from etch_data_tool.import_service import import_directory
 from etch_data_tool.reader import file_hash, read_workbook
 from etch_data_tool.reports import export_tcad, write_reports
 from etch_data_tool.source_grid import source_window
+from etch_data_tool.source_grid import database_sheet_window, source_sync_state
 
 def test_generate_required_synthetic_cases(tmp_path):
     made=generate_samples(tmp_path); assert len(made)>=25
@@ -226,3 +228,170 @@ def test_wal_reader_is_not_blocked_by_atomic_import_and_nodes_are_linked(tmp_pat
     with connect_database(database,readonly=True) as connection:
         assert connection.execute("SELECT COUNT(*) FROM extracted_fields WHERE node_id IS NULL").fetchone()[0]==0
         assert connection.execute("SELECT COUNT(*) FROM data_nodes WHERE hierarchy_level=1").fetchone()[0]>=2
+
+
+def test_database_preview_stays_on_imported_snapshot_until_reimport(tmp_path):
+    from openpyxl import Workbook
+
+    data = tmp_path / "data"
+    data.mkdir()
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Results"
+    sheet.append(["Sample", "Gas", "Response"])
+    sheet.append(["S1", "N2", 10])
+    path = data / "snapshot.xlsx"
+    workbook.save(path)
+    database = tmp_path / "snapshot.db"
+    import_directory(data, database)
+
+    records = query_fields(database, text="N2")
+    first = records[0]
+    original = database_sheet_window(
+        database, "snapshot.xlsx", 1, "Results", ["C2"], maximum_rows=20
+    )
+    assert original.frame.loc[2, "C"] == 10
+    assert source_sync_state(path, first["sha256"]).status == "synchronized"
+
+    workbook = load_workbook(path)
+    workbook["Results"]["C2"] = 99
+    workbook.save(path)
+    assert source_sync_state(path, first["sha256"]).status == "changed"
+    unchanged_preview = database_sheet_window(
+        database, "snapshot.xlsx", 1, "Results", ["C2"], maximum_rows=20
+    )
+    assert unchanged_preview.frame.loc[2, "C"] == 10
+
+    _, report = import_directory(data, database)
+    assert report["new_versions"] == 1
+    latest = query_fields(database, text="N2")
+    assert {record["version_number"] for record in latest} == {2}
+    assert next(
+        record["normalized_value"]
+        for record in latest
+        if record["normalized_field_name"] == "response"
+    ) == "99"
+
+
+def test_related_text_requires_both_terms_on_same_worksheet(tmp_path):
+    from openpyxl import Workbook
+
+    data = tmp_path / "data"
+    data.mkdir()
+    workbook = Workbook()
+    first = workbook.active
+    first.title = "CD Results"
+    first.append(["Gas", "Top CD"])
+    first.append(["N2", 100])
+    second = workbook.create_sheet("Depth Results")
+    second.append(["Gas", "Depth"])
+    second.append(["N2", 200])
+    workbook.save(data / "related.xlsx")
+    database = tmp_path / "related.db"
+    import_directory(data, database)
+
+    records = query_fields(database, text="N2", related_text="Top CD")
+    assert {record["sheet_name"] for record in records} == {"CD Results"}
+    assert {record["normalized_field_name"] for record in records} >= {"gas_name", "top_cd"}
+
+
+def test_inline_review_updates_only_normalized_data_and_keeps_audit(tmp_path):
+    from openpyxl import Workbook
+
+    data = tmp_path / "data"
+    data.mkdir()
+    workbook = Workbook()
+    workbook.active.append(["Sample", "Gas", "Response"])
+    workbook.active.append(["S1", "N2", 10])
+    workbook.save(data / "review.xlsx")
+    database = tmp_path / "review.db"
+    import_directory(data, database)
+    target = next(
+        record
+        for record in query_fields(database, text="N2")
+        if record["normalized_field_name"] == "response"
+    )
+    summary = apply_inline_edits(
+        database,
+        [
+            {
+                "field_id": target["id"],
+                "expected_name": target["normalized_field_name"],
+                "expected_value": target["normalized_value"],
+                "expected_unit": target["normalized_unit"] or "",
+                "normalized_name": "response_score",
+                "normalized_value": "11",
+                "normalized_unit": "score",
+                "reviewer_note": "confirmed in app",
+            }
+        ],
+        "tester",
+    )
+    assert summary["updated"] == 1
+    with connect_database(database, readonly=True) as connection:
+        field = connection.execute(
+            "SELECT raw_field_name,raw_value,normalized_field_name,normalized_value,"
+            "normalized_unit FROM extracted_fields WHERE id=?",
+            (target["id"],),
+        ).fetchone()
+        history = connection.execute(
+            "SELECT reviewer,action,reviewer_note FROM field_edit_history WHERE field_id=?",
+            (target["id"],),
+        ).fetchone()
+    assert field == ("Response", "10", "response_score", "11", "score")
+    assert history == ("tester", "inline_update", "confirmed in app")
+
+
+def test_streamlit_search_groups_sheet_and_uses_database_snapshot(tmp_path):
+    from openpyxl import Workbook
+    from streamlit.testing.v1 import AppTest
+
+    data = tmp_path / "data"
+    data.mkdir()
+    workbook = Workbook()
+    workbook.active.title = "Research Results"
+    workbook.active.append(["Sample", "Gas", "Top CD"])
+    workbook.active.append(["S1", "N2", 100])
+    path = data / "app.xlsx"
+    workbook.save(path)
+    database = tmp_path / "app.db"
+    import_directory(data, database)
+    app_path = Path(__file__).parents[1] / "src" / "etch_data_tool" / "app.py"
+
+    app = AppTest.from_file(str(app_path), default_timeout=15).run()
+    app.sidebar.text_input[0].set_value(str(database)).run()
+    next(item for item in app.text_input if item.label == "想找什麼？").set_value("N2").run()
+    assert not app.exception
+    assert any(item.value == "同分頁資料庫快照" for item in app.subheader)
+    assert any("找到 1 個相關工作表" in item.value for item in app.success)
+
+    workbook = load_workbook(path)
+    workbook["Research Results"]["C2"] = 999
+    workbook.save(path)
+    app.run()
+    assert not app.exception
+    assert any("原始 Excel 已在匯入後變更" in item.value for item in app.warning)
+
+
+def test_streamlit_inline_review_page_loads_without_csv(tmp_path):
+    from openpyxl import Workbook
+    from streamlit.testing.v1 import AppTest
+
+    data = tmp_path / "data"
+    data.mkdir()
+    workbook = Workbook()
+    workbook.active.append(["Sample", "Gas", "Response"])
+    workbook.active.append(["S1", "N2", 10])
+    workbook.save(data / "review_app.xlsx")
+    database = tmp_path / "review_app.db"
+    import_directory(data, database)
+    app_path = Path(__file__).parents[1] / "src" / "etch_data_tool" / "app.py"
+
+    app = AppTest.from_file(str(app_path), default_timeout=15).run()
+    app.sidebar.text_input[0].set_value(str(database)).run()
+    app.sidebar.radio[0].set_value("確認與修正").run()
+    next(
+        item for item in app.text_input if item.label == "先找要修正的欄位或內容"
+    ).set_value("N2").run()
+    assert not app.exception
+    assert any("只勾選「儲存」的列" in item.value for item in app.caption)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import json
 import re
 from typing import Any
 
@@ -9,6 +10,9 @@ import pandas as pd
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
+
+from .database import connect_database, initialize_database
+from .reader import file_hash
 
 
 @dataclass
@@ -18,6 +22,37 @@ class SourceWindow:
     frame: pd.DataFrame
     focus_cells: set[str]
     note: str = ""
+
+
+@dataclass
+class SourceSyncState:
+    """Describe whether the live workbook still matches the imported immutable version."""
+
+    status: str
+    message: str
+
+
+def source_sync_state(source_path: Path, imported_sha256: str) -> SourceSyncState:
+    """Compare a live source workbook with its imported hash without changing either."""
+    if not source_path.exists():
+        return SourceSyncState(
+            "missing",
+            "找不到原始 Excel；以下仍顯示資料庫中已匯入的快照。",
+        )
+    try:
+        current_sha256 = file_hash(source_path)
+    except OSError as exc:
+        return SourceSyncState(
+            "unavailable",
+            f"目前無法檢查原始 Excel：{exc}。以下顯示資料庫快照。",
+        )
+    if current_sha256 != imported_sha256:
+        return SourceSyncState(
+            "changed",
+            "原始 Excel 已在匯入後變更。以下預覽仍固定顯示資料庫版本；"
+            "請重新匯入後再核對或開啟定位。",
+        )
+    return SourceSyncState("synchronized", "原始 Excel 與目前資料庫版本一致。")
 
 
 def _selected_rows(block_start: int, block_end: int, source_row: int) -> list[int | str]:
@@ -49,6 +84,129 @@ def _selected_columns(
                 combined.append("…")
             combined.append(column)
     return combined
+
+
+def _compact_axis(
+    start: int,
+    end: int,
+    focus: list[int],
+    maximum: int,
+    radius: int,
+) -> list[int | str]:
+    """Keep headers and neighborhoods around all matches, inserting visual gaps."""
+    if end < start:
+        return []
+    if end - start + 1 <= maximum:
+        return list(range(start, end + 1))
+    chosen: list[int] = []
+    candidates = [
+        *range(start, min(end + 1, start + 4)),
+        *(
+            number
+            for center in sorted(set(focus))
+            for number in range(max(start, center - radius), min(end, center + radius) + 1)
+        ),
+    ]
+    if not focus:
+        candidates.extend(range(start, min(end + 1, start + maximum)))
+    for number in candidates:
+        if number not in chosen:
+            chosen.append(number)
+        if len(chosen) >= maximum:
+            break
+    ordered = sorted(chosen)
+    compact: list[int | str] = []
+    gap_number = 0
+    for number in ordered:
+        if compact and isinstance(compact[-1], int) and number > compact[-1] + 1:
+            gap_number += 1
+            compact.append(f"…{gap_number}")
+        compact.append(number)
+    if ordered and ordered[-1] < end:
+        gap_number += 1
+        compact.append(f"…{gap_number}")
+    return compact
+
+
+def database_sheet_window(
+    database: Path,
+    relative_path: str,
+    version_number: int,
+    sheet_name: str,
+    focus_cells: list[str],
+    maximum_rows: int = 60,
+    maximum_columns: int = 24,
+) -> SourceWindow:
+    """Rebuild a worksheet-oriented preview only from the immutable imported snapshot."""
+    initialize_database(database)
+    sql = """
+    SELECT db.start_row,db.end_row,db.start_column,db.end_column,db.data_json
+    FROM detected_blocks db
+    JOIN sheets sh ON sh.id=db.sheet_id
+    JOIN workbook_versions wv ON wv.id=sh.workbook_version_id
+    JOIN source_files sf ON sf.id=wv.source_file_id
+    WHERE sf.relative_path=? AND wv.version_number=? AND sh.sheet_name=?
+    ORDER BY db.start_row,db.start_column
+    """
+    with connect_database(database, readonly=True) as connection:
+        blocks = connection.execute(
+            sql, (relative_path, version_number, sheet_name)
+        ).fetchall()
+    if not blocks:
+        raise KeyError(f"資料庫中找不到工作表快照：{relative_path} / {sheet_name}")
+
+    cells: dict[tuple[int, int], Any] = {}
+    min_row = min(int(block[0]) for block in blocks)
+    max_row = max(int(block[1]) for block in blocks)
+    min_column = min(int(block[2]) for block in blocks)
+    max_column = max(int(block[3]) for block in blocks)
+    for start_row, _end_row, start_column, _end_column, data_json in blocks:
+        matrix = json.loads(data_json or "[]")
+        if isinstance(matrix, dict):
+            matrix = matrix.get("matrix", [])
+        for row_offset, row in enumerate(matrix):
+            for column_offset, value in enumerate(row):
+                cells[(int(start_row) + row_offset, int(start_column) + column_offset)] = value
+
+    parsed_focus = [
+        coordinate_to_tuple(str(coordinate))
+        for coordinate in focus_cells
+        if re.fullmatch(r"[A-Z]+\d+", str(coordinate))
+    ]
+    focus_rows = [row for row, _ in parsed_focus]
+    focus_columns = [column for _, column in parsed_focus]
+    rows = _compact_axis(min_row, max_row, focus_rows, maximum_rows, radius=4)
+    columns = _compact_axis(
+        min_column, max_column, focus_columns, maximum_columns, radius=4
+    )
+    data: list[list[Any]] = []
+    for row in rows:
+        if not isinstance(row, int):
+            data.append(["" if isinstance(column, int) else "…" for column in columns])
+            continue
+        data.append(
+            [
+                cells.get((row, column), "") if isinstance(column, int) else "…"
+                for column in columns
+            ]
+        )
+    frame = pd.DataFrame(
+        data,
+        index=rows,
+        columns=[
+            get_column_letter(column) if isinstance(column, int) else str(column)
+            for column in columns
+        ],
+    )
+    frame.index.name = "Excel 列"
+    return SourceWindow(
+        frame=frame,
+        focus_cells=set(focus_cells),
+        note=(
+            f"顯示資料庫版本 {version_number} 的匯入快照；不會讀取尚未重新匯入的"
+            " Excel 變更。黃色是搜尋命中的儲存格。"
+        ),
+    )
 
 
 def source_window(

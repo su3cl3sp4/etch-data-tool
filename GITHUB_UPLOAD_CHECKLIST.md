@@ -7,7 +7,7 @@
 - [ ] 確認 sample/output/database 未被追蹤。
 - [ ] 確認 `git remote -v` 指向正確的 **Private** repository。
 - [ ] `git add .` 後再次檢查 `git status`，不可包含真實 Excel、SQLite 或 output。
-- [ ] `git commit -m "Add step-based recipe search and display"`
+- [ ] `git commit -m "Improve synchronized previews and in-app review"`
 - [ ] `git pull --rebase origin main`
 - [ ] `git push origin main`
 - [ ] 不要將 Repository 改為 Public。

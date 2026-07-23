@@ -50,14 +50,22 @@ def variable_statistics(
     numeric_only: bool = True,
     cooccurs_with: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Return only variables that occur in the current context, with real record counts."""
+    """Return numeric variables from current worksheet context, with real record counts."""
     initialize_database(database)
     sql = """
     SELECT ef.normalized_field_name AS name,
            COUNT(DISTINCT ef.node_id) AS record_count,
            SUM(CASE WHEN ef.data_type IN ('number','number_text') THEN 1 ELSE 0 END) AS numeric_count
     FROM extracted_fields ef
+    JOIN detected_blocks db ON db.id=ef.block_id
+    JOIN sheets sh ON sh.id=db.sheet_id
+    JOIN workbook_versions wv ON wv.id=sh.workbook_version_id
     WHERE ef.node_id IS NOT NULL AND ef.normalized_field_name IS NOT NULL
+      AND wv.version_number=(
+        SELECT MAX(wv2.version_number)
+        FROM workbook_versions wv2
+        WHERE wv2.source_file_id=wv.source_file_id
+      )
     """
     params: list[Any] = []
     if numeric_only:
@@ -71,15 +79,20 @@ def variable_statistics(
         """
     if text:
         sql += """
-        AND ef.node_id IN (
-          SELECT DISTINCT node_id FROM extracted_fields
-          WHERE node_id IS NOT NULL
-            AND (raw_field_name REGEXP ? OR raw_value REGEXP ?
-                 OR normalized_field_name REGEXP ? OR normalized_value REGEXP ?)
+        AND db.sheet_id IN (
+          SELECT DISTINCT db2.sheet_id
+          FROM extracted_fields ef2
+          JOIN detected_blocks db2 ON db2.id=ef2.block_id
+          JOIN sheets sh2 ON sh2.id=db2.sheet_id
+          JOIN workbook_versions wv2 ON wv2.id=sh2.workbook_version_id
+          JOIN source_files sf2 ON sf2.id=wv2.source_file_id
+          WHERE raw_field_name REGEXP ? OR raw_value REGEXP ?
+             OR normalized_field_name REGEXP ? OR normalized_value REGEXP ?
+             OR sh2.sheet_name REGEXP ? OR sf2.file_name REGEXP ?
         )
         """
         pattern = _search_pattern(text)
-        params.extend([pattern, pattern, pattern, pattern])
+        params.extend([pattern, pattern, pattern, pattern, pattern, pattern])
     if cooccurs_with:
         sql += """
         AND ef.node_id IN (
@@ -101,13 +114,15 @@ def query_fields(
     text: str = "",
     variables: list[str] | None = None,
     process_classes: list[str] | None = None,
+    related_text: str = "",
+    latest_only: bool = True,
     limit: int = 10000,
 ) -> list[dict[str, Any]]:
-    """Query traceable long-form fields using parameterized filters."""
+    """Query fields, optionally requiring another term anywhere on the same worksheet."""
     initialize_database(database)
     sql = """
     SELECT ef.id, sf.file_name, sf.relative_path, ir.input_path,
-           wv.sha256, wv.version_number,
+           wv.sha256, wv.version_number, wv.imported_at,
            sh.sheet_name, db.block_key, db.predicted_type, pc.process_class,
            db.start_row AS block_start_row, db.end_row AS block_end_row,
            db.start_column AS block_start_column, db.end_column AS block_end_column,
@@ -140,17 +155,45 @@ def query_fields(
                 f"({','.join('?' for _ in process_classes)})"
             )
             params.extend(process_classes)
+        if latest_only:
+            sql += """
+            AND wv.version_number=(
+              SELECT MAX(wv2.version_number)
+              FROM workbook_versions wv2
+              WHERE wv2.source_file_id=wv.source_file_id
+            )
+            """
         if text and not has_legacy_rows:
             sql += """
-            AND ef.node_id IN (
-              SELECT DISTINCT node_id FROM extracted_fields
-              WHERE node_id IS NOT NULL
-                AND (raw_field_name REGEXP ? OR raw_value REGEXP ?
-                     OR normalized_field_name REGEXP ? OR normalized_value REGEXP ?)
+            AND (
+              ef.node_id IN (
+                SELECT DISTINCT node_id FROM extracted_fields
+                WHERE node_id IS NOT NULL
+                  AND (raw_field_name REGEXP ? OR raw_value REGEXP ?
+                       OR normalized_field_name REGEXP ? OR normalized_value REGEXP ?)
+              )
+              OR sf.file_name REGEXP ?
+              OR sh.sheet_name REGEXP ?
             )
             """
             pattern = _search_pattern(text)
-            params.extend([pattern, pattern, pattern, pattern])
+            params.extend([pattern, pattern, pattern, pattern, pattern, pattern])
+        if related_text and not has_legacy_rows:
+            sql += """
+            AND sh.id IN (
+              SELECT DISTINCT db2.sheet_id
+              FROM extracted_fields ef2
+              JOIN detected_blocks db2 ON db2.id=ef2.block_id
+              JOIN sheets sh2 ON sh2.id=db2.sheet_id
+              JOIN workbook_versions wv2 ON wv2.id=sh2.workbook_version_id
+              JOIN source_files sf2 ON sf2.id=wv2.source_file_id
+              WHERE ef2.raw_field_name REGEXP ? OR ef2.raw_value REGEXP ?
+                 OR ef2.normalized_field_name REGEXP ? OR ef2.normalized_value REGEXP ?
+                 OR sh2.sheet_name REGEXP ? OR sf2.file_name REGEXP ?
+            )
+            """
+            pattern = _search_pattern(related_text)
+            params.extend([pattern, pattern, pattern, pattern, pattern, pattern])
         if variables:
             sql += f" AND ef.normalized_field_name IN ({','.join('?' for _ in variables)})"
             params.extend(variables)
@@ -173,6 +216,29 @@ def query_fields(
             record["relative_path"], record["version_number"], record["sheet_name"],
             record["block_key"], record["source_row"] or _source_row(record["cell_coordinate"]))
             in matched_rows]
+    if related_text and has_legacy_rows:
+        pattern = _search_pattern(related_text)
+        matching_sheets = {
+            (record["relative_path"], record["version_number"], record["sheet_name"])
+            for record in records
+            if any(
+                re.search(pattern, str(record.get(key, "")), re.IGNORECASE) is not None
+                for key in (
+                    "file_name",
+                    "sheet_name",
+                    "raw_field_name",
+                    "raw_value",
+                    "normalized_field_name",
+                    "normalized_value",
+                )
+            )
+        }
+        records = [
+            record
+            for record in records
+            if (record["relative_path"], record["version_number"], record["sheet_name"])
+            in matching_sheets
+        ]
     if variables and has_legacy_rows:
         records = [record for record in records if record["normalized_field_name"] in variables]
     return records[:limit]
@@ -252,6 +318,133 @@ def field_matches_text(record: dict[str, Any], text: str) -> bool:
         re.search(pattern, str(record.get(key, "")), re.IGNORECASE) is not None
         for key in ("raw_field_name", "raw_value", "normalized_field_name", "normalized_value")
     )
+
+
+def sheet_fields(
+    database: Path,
+    relative_path: str,
+    version_number: int,
+    sheet_name: str,
+    limit: int = 50000,
+) -> list[dict[str, Any]]:
+    """Return all imported fields for one immutable workbook-version worksheet."""
+    initialize_database(database)
+    sql = """
+    SELECT ef.id, sf.file_name, sf.relative_path, ir.input_path,
+           wv.sha256, wv.version_number, wv.imported_at,
+           sh.sheet_name, db.block_key, db.predicted_type,
+           db.start_row AS block_start_row, db.end_row AS block_end_row,
+           db.start_column AS block_start_column, db.end_column AS block_end_column,
+           ef.raw_field_name, ef.normalized_field_name, ef.raw_value,
+           ef.normalized_value, ef.normalized_unit, ef.data_type,
+           ef.field_role, ef.cell_coordinate, ef.value_origin_coordinate,
+           ef.confidence, ef.review_status,
+           dn.id AS node_id, dn.parent_node_id, dn.node_type, dn.label AS node_label,
+           dn.flexible_json AS node_details_json,
+           COALESCE(dn.source_row,ef.source_row) AS source_row, dn.hierarchy_level
+    FROM extracted_fields ef
+    JOIN detected_blocks db ON db.id=ef.block_id
+    JOIN sheets sh ON sh.id=db.sheet_id
+    JOIN workbook_versions wv ON wv.id=sh.workbook_version_id
+    LEFT JOIN import_runs ir ON ir.id=wv.import_run_id
+    JOIN source_files sf ON sf.id=wv.source_file_id
+    LEFT JOIN data_nodes dn ON dn.id=ef.node_id
+    WHERE sf.relative_path=? AND wv.version_number=? AND sh.sheet_name=?
+    ORDER BY db.start_row, dn.source_row, ef.cell_coordinate
+    LIMIT ?
+    """
+    with connect_database(database, readonly=True) as connection:
+        connection.row_factory = sqlite3.Row
+        return [
+            dict(row)
+            for row in connection.execute(
+                sql, (relative_path, version_number, sheet_name, limit)
+            )
+        ]
+
+
+def apply_inline_edits(
+    database: Path,
+    edits: list[dict[str, Any]],
+    reviewer: str,
+) -> dict[str, int]:
+    """Apply human-readable in-app edits with optimistic concurrency and audit history."""
+    summary = {"updated": 0, "unchanged": 0, "conflicts": 0, "invalid": 0}
+    initialize_database(database)
+    with connect_database(database) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        for edit in edits:
+            try:
+                field_id = int(edit["field_id"])
+            except (KeyError, TypeError, ValueError):
+                summary["invalid"] += 1
+                continue
+            current = connection.execute(
+                "SELECT normalized_field_name,normalized_value,normalized_unit,review_status "
+                "FROM extracted_fields WHERE id=?",
+                (field_id,),
+            ).fetchone()
+            if current is None:
+                summary["invalid"] += 1
+                continue
+            expected = (
+                str(edit.get("expected_name") or ""),
+                str(edit.get("expected_value") or ""),
+                str(edit.get("expected_unit") or ""),
+            )
+            actual = tuple(str(value or "") for value in current[:3])
+            if expected != actual:
+                summary["conflicts"] += 1
+                continue
+            proposed_name = edit.get("normalized_name")
+            proposed_value = edit.get("normalized_value")
+            proposed_unit = edit.get("normalized_unit")
+            after = (
+                str(current[0] or "") if proposed_name is None else str(proposed_name),
+                str(current[1] or "") if proposed_value is None else str(proposed_value),
+                str(current[2] or "") if proposed_unit is None else str(proposed_unit),
+                "approved",
+            )
+            if after[:3] == actual and current[3] == "approved":
+                summary["unchanged"] += 1
+                continue
+            before_json = json.dumps(
+                {
+                    "normalized_field_name": current[0],
+                    "normalized_value": current[1],
+                    "normalized_unit": current[2],
+                    "review_status": current[3],
+                },
+                ensure_ascii=False,
+            )
+            after_json = json.dumps(
+                {
+                    "normalized_field_name": after[0],
+                    "normalized_value": after[1],
+                    "normalized_unit": after[2],
+                    "review_status": after[3],
+                },
+                ensure_ascii=False,
+            )
+            connection.execute(
+                "UPDATE extracted_fields SET normalized_field_name=?,normalized_value=?,"
+                "normalized_unit=?,review_status=? WHERE id=?",
+                (*after, field_id),
+            )
+            connection.execute(
+                "INSERT INTO field_edit_history(field_id,reviewer,action,before_json,after_json,"
+                "reviewer_note) VALUES(?,?,?,?,?,?)",
+                (
+                    field_id,
+                    reviewer,
+                    "inline_update",
+                    before_json,
+                    after_json,
+                    str(edit.get("reviewer_note") or ""),
+                ),
+            )
+            summary["updated"] += 1
+    return summary
 
 
 def display_field_name(record: dict[str, Any]) -> str:
