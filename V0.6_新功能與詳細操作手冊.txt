@@ -199,7 +199,7 @@ python -c "from etch_data_tool import __version__; print(__version__)"
 
 正確結果應為：
 
-0.6.0
+0.6.1
 
 注意：版本名稱是兩個底線加 version 再加兩個底線：__version__。
 不要輸入 **version**。

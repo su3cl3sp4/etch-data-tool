@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.1 — 2026-07-24
+
+- 將 Pillow 最低與離線鎖定版本升級至 12.3.0，修正 GitHub Dependabot／PyPI 稽核回報的影像與字型解析漏洞。
+- 漏洞類型包含惡意輸入造成的記憶體耗盡、越界讀取、資訊洩漏風險與 WindowsViewer 路徑命令注入；本次不涉及 repository 中的公司資料、密碼或憑證。
+
 ## 0.6.0 — 2026-07-24
 
 - 搜尋預覽改用匯入時保存在 `detected_blocks.data_json` 的資料庫快照，不再直接讀取可能已變更的來源 Excel。
