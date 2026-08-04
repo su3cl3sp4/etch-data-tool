@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0 — 2026-08-05
+
+- 新增五分頁標準格式解析器：`main`、`tool model`、`tool RCP`、`log`、`data`。
+- 新增 run、Recipe step/parameter、機台能力、TEM measurement、log signal/time point 專用長表，並保留來源儲存格。
+- `press`／`pressure` 等別名可對應至同一標準變數；RF 頻率與氣體種類仍保有不同變數身分。
+- 新增同機台「Recipe 比較」介面：run-level 結果摘要、參數差異、機台能力範圍位移與候選關係。
+- TEM 多點量測不會被誤計為獨立 run；小樣本會顯示資料不足或探索性警告，不宣稱因果。
+- 新增來源 Excel 精確開啟、analysis-ready long/wide CSV，以及 9 份完全虛構的標準格式測試資料。
+- 空白模板儲存格不寫入 observation value table；格式錯誤、文字數值與超出機台範圍仍保留原值並提示。
+
 ## 0.6.1 — 2026-07-24
 
 - 將 Pillow 最低與離線鎖定版本升級至 12.3.0，修正 GitHub Dependabot／PyPI 稽核回報的影像與字型解析漏洞。

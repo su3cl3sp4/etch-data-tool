@@ -7,7 +7,21 @@ from typing import Any
 from .blocks import detect_blocks
 from .config import load_yaml
 from .extract import extract_fields
+from .models import Block
 from .reader import file_hash, profile_sheet, read_workbook
+from .standardized import parse_standardized_workbook
+
+
+STANDARDIZED_SECTIONS = (
+    "standardized_runs",
+    "standardized_links",
+    "tool_model_capabilities",
+    "standardized_recipe_steps",
+    "standardized_recipe_parameters",
+    "standardized_measurements",
+    "standardized_log_signals",
+    "standardized_log_values",
+)
 
 
 def classify_process(
@@ -75,6 +89,7 @@ def inspect_directory(
         "images": [],
         "issues": [],
         "classifications": [],
+        **{section: [] for section in STANDARDIZED_SECTIONS},
     }
     known = skip_hashes or set()
     for path in sorted(input_dir.rglob("*.xlsx")):
@@ -92,17 +107,55 @@ def inspect_directory(
         sheets, issues = read_workbook(path)
         file_record["status"] = "failed" if issues else "success"
         result["issues"].extend(issues)
+        standardized = parse_standardized_workbook(
+            path.name,
+            str(path.relative_to(input_dir)),
+            sheets,
+            config_dir,
+        )
+        for section in STANDARDIZED_SECTIONS:
+            result[section].extend(standardized[section])
+        result["issues"].extend(standardized["issues"])
+        standardized_detected = bool(standardized["standardized_runs"]) and not any(
+            issue.get("type") == "standardized_ambiguous_detail_assignment"
+            for issue in standardized["issues"]
+        )
         for sheet in sheets:
             relative_path = str(path.relative_to(input_dir))
             profile = profile_sheet(path.name, sheet)
-            blocks = detect_blocks(
-                path.name,
-                sheet["name"],
-                sheet["matrix"],
-                sheet["images"],
-                config_dir,
-                sheet["merged_ranges"],
-            )
+            if standardized_detected:
+                matrix = sheet["matrix"]
+                width = max((len(row) for row in matrix), default=0)
+                blocks = (
+                    [
+                        Block(
+                            f"{sheet['name']}-STANDARD",
+                            path.name,
+                            sheet["name"],
+                            1,
+                            len(matrix),
+                            1,
+                            width,
+                            matrix,
+                            "standardized_full_sheet_snapshot",
+                            f"standardized_{str(sheet['name']).lower().replace(' ', '_')}",
+                            0.99,
+                            classification_reason="validated standardized workbook signature",
+                            merged_ranges=sheet["merged_ranges"],
+                        )
+                    ]
+                    if matrix and width
+                    else []
+                )
+            else:
+                blocks = detect_blocks(
+                    path.name,
+                    sheet["name"],
+                    sheet["matrix"],
+                    sheet["images"],
+                    config_dir,
+                    sheet["merged_ranges"],
+                )
             profile.likely_block_count = len(blocks)
             profile_record = asdict(profile)
             profile_record["relative_path"] = relative_path
@@ -114,11 +167,12 @@ def inspect_directory(
                 block_records.append(block_record)
             result["blocks"].extend(block_records)
             sheet_fields: list[dict[str, Any]] = []
-            for block in blocks:
-                for field in extract_fields(block, config_dir):
-                    field_record = asdict(field)
-                    field_record["relative_path"] = relative_path
-                    sheet_fields.append(field_record)
+            if not standardized_detected:
+                for block in blocks:
+                    for field in extract_fields(block, config_dir):
+                        field_record = asdict(field)
+                        field_record["relative_path"] = relative_path
+                        sheet_fields.append(field_record)
             result["fields"].extend(sheet_fields)
             result["issues"].extend(_type_issues(sheet_fields, config_dir))
             result["images"].extend(
@@ -132,12 +186,13 @@ def inspect_directory(
                 for value in row
                 if value not in (None, "")
             )
-            result["classifications"].append(
-                {
-                    "file_name": path.name,
-                    "relative_path": relative_path,
-                    "sheet_name": sheet["name"],
-                    **classify_process(path.name, sheet["name"], text, config_dir),
-                }
-            )
+            if not standardized_detected:
+                result["classifications"].append(
+                    {
+                        "file_name": path.name,
+                        "relative_path": relative_path,
+                        "sheet_name": sheet["name"],
+                        **classify_process(path.name, sheet["name"], text, config_dir),
+                    }
+                )
     return result

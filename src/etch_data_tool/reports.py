@@ -3,7 +3,23 @@ from pathlib import Path
 from typing import Any
 import csv, json
 
-SECTIONS={"workbook_summary":"files","sheet_summary":"sheets","block_summary":"blocks","extracted_fields":"fields","process_classification":"classifications","image_metadata":"images","data_quality":"issues"}
+SECTIONS={
+    "workbook_summary":"files",
+    "sheet_summary":"sheets",
+    "block_summary":"blocks",
+    "extracted_fields":"fields",
+    "process_classification":"classifications",
+    "image_metadata":"images",
+    "data_quality":"issues",
+    "standardized_runs":"standardized_runs",
+    "standardized_links":"standardized_links",
+    "tool_model_capabilities":"tool_model_capabilities",
+    "standardized_recipe_steps":"standardized_recipe_steps",
+    "standardized_recipe_parameters":"standardized_recipe_parameters",
+    "standardized_measurements":"standardized_measurements",
+    "standardized_log_signals":"standardized_log_signals",
+    "standardized_log_values":"standardized_log_values",
+}
 
 def _csv(path: Path, records: list[dict[str,Any]]) -> None:
     if not records: path.write_text("",encoding="utf-8"); return
@@ -31,4 +47,3 @@ def export_tcad(result: dict[str,Any],output: Path) -> list[Path]:
     csv_path=output/"tcad_inputs.csv"; _csv(csv_path,rows)
     json_path=output/"tcad_inputs.json"; json_path.write_text(json.dumps({"disclaimer":"Generic preprocessing export; no TCAD vendor format assumed.","records":rows},ensure_ascii=False,indent=2,default=str),encoding="utf-8")
     return [csv_path,json_path]
-

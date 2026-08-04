@@ -26,6 +26,16 @@ def read_workbook(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, str]
             matrix = [[cell.value for cell in row] for row in vws.iter_rows()]
             formula_cells = {cell.coordinate: cell.value for row in fws.iter_rows() for cell in row
                              if isinstance(cell.value, str) and cell.value.startswith("=")}
+            hyperlinks: dict[str, dict[str, str | None]] = {}
+            for row in fws.iter_rows():
+                for cell in row:
+                    if cell.hyperlink is None:
+                        continue
+                    hyperlinks[cell.coordinate] = {
+                        "target": cell.hyperlink.target,
+                        "location": cell.hyperlink.location,
+                        "display": cell.hyperlink.display,
+                    }
             images: list[ImageInfo] = []
             for image in getattr(vws, "_images", []):
                 marker = getattr(getattr(image, "anchor", None), "_from", None)
@@ -35,7 +45,8 @@ def read_workbook(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, str]
                     f"{get_column_letter(column)}{row}" if row and column else "unknown", row, column,
                     float(image.width), float(image.height), str(getattr(image, "format", "unknown"))))
             sheets.append({"name": vws.title, "matrix": matrix, "formulas": formula_cells,
-                           "merged_ranges": [str(r) for r in vws.merged_cells.ranges], "images": images})
+                           "merged_ranges": [str(r) for r in vws.merged_cells.ranges],
+                           "hyperlinks": hyperlinks, "images": images})
     except Exception as exc:
         issues.append({"type": "workbook_read_error", "message": str(exc), "file": path.name})
     if file_hash(path) != before:
@@ -60,4 +71,3 @@ def profile_sheet(file_name: str, sheet: dict[str, Any]) -> SheetProfile:
                         round(1 - len(values) / total, 4), round(numeric / max(1, len(values)), 4),
                         round(text / max(1, len(values)), 4), round(dates / max(1, len(values)), 4),
                         len(sheet["formulas"]), len(sheet["merged_ranges"]), len(sheet["images"]), headers[:5])
-

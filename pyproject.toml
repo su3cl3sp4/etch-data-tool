@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "etch-data-tool"
-version = "0.6.1"
+version = "0.7.0"
 description = "Offline, traceable discovery and ETL for heterogeneous experiment workbooks"
 requires-python = ">=3.11"
 dependencies = ["openpyxl>=3.1", "PyYAML>=6.0", "Pillow>=12.3.0", "pandas>=2.2", "streamlit>=1.41"]
@@ -22,7 +22,7 @@ include = ["etch_data_tool*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests_v2"]
-addopts = "-q"
+addopts = "-q -p no:cacheprovider"
 
 [tool.ruff]
 line-length = 110

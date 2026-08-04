@@ -12,6 +12,80 @@ def _rows(ws, process="Unknown", count=4):
     ws.append([MARK]); ws.append(["Experiment ID","Process Type","Recipe ID","Gas Flow (sccm)","Pressure (mTorr)","Top CD (nm)"])
     for i in range(count): ws.append([f"SYN-{process}-{i+1}",process,f"FAKE-{random.randint(1,9)}",random.randint(1,99),random.randint(1,99),random.randint(50,250)])
 
+def _standardized_recipe_sample(
+    output: Path,
+    run_number: int,
+    recipe_code: str,
+    pressure: float,
+    n2_flow: float,
+    cd_center: float,
+) -> Path:
+    """Create one wholly fictional five-sheet run for same-tool Recipe comparison tests."""
+    workbook = Workbook()
+    main = workbook.active
+    main.title = "main"
+    main.append(
+        [
+            "node", "Experiment ID", "lot ID", "wafer ID", "part ID", "stage",
+            "layer", "ope_no", "TV#", "RCP code", "purpose of RCP", "POR(start)",
+            "POR(end)", "tool brand", "tool model", "tool version", "tool RCP",
+            "process start time", "process end time", "tool ID", "chamber", "log", "data",
+        ]
+    )
+    main.append(
+        [
+            "NODE-SYN", f"SYN-RUN-{run_number:02d}", "LOT-SYN", f"W{run_number:02d}",
+            f"PART-{run_number:02d}", "STAGE-SYN", "LAYER-SYN", "OP-SYN", "TV-SYN",
+            recipe_code, "FICTIONAL COMPARISON ONLY", None, None, "Synthetic Vendor",
+            "Model Z", "Gen-1", "open", f"2026-01-{run_number:02d} 08:00:00",
+            f"2026-01-{run_number:02d} 08:10:00", "TOOL-SYN-01", "CH-X", "open", "open",
+        ]
+    )
+    main["Q2"].hyperlink = "#'tool RCP'!A1"
+    main["V2"].hyperlink = "#log!A1"
+    main["W2"].hyperlink = "#data!A1"
+
+    model = workbook.create_sheet("tool model")
+    model.append(["Synthetic model name", "Model Z"])
+    model.append(["version", "Gen-1"])
+    model.append(["2M Hz power range", "0-100 W"])
+    model.append(["pressure range", "0-100 mTorr"])
+    model.append(["N2 range", "0-200 sccm"])
+    model.append(["pulsing mode", "fictional-mode"])
+
+    recipe = workbook.create_sheet("tool RCP")
+    recipe.append(["recipe:", recipe_code])
+    recipe.append(
+        ["step", "pressure (mTorr)", "RF 2m Hz (W)", "step type", "time (s)", "N2 (sccm)"]
+    )
+    recipe.append(["stabilize", pressure - 1, 20 + run_number % 3, "stab", 3, n2_flow - 2])
+    recipe.append(["fictional main", pressure, 35 + run_number % 4, "time", 8, n2_flow])
+    recipe.append(["complete", pressure - 2, 10, "end", 2, 0])
+
+    log = workbook.create_sheet("log")
+    log.append([f"SYN-LOG-{run_number:02d}"])
+    log.append(["tool chamber", "CH-X"])
+    log.append([None, "rule", "t0", "t1", "t2"])
+    log.append(["pressure (mTorr)", "fictional range only", pressure - 1, pressure, pressure + 0.5])
+    log.append(["temperature (C)", "fictional range only", 10, 11, 12])
+
+    data = workbook.create_sheet("data")
+    sample_ids = [f"SYN-S{run_number:02d}-{index}" for index in range(1, 5)]
+    data.append([None, *sample_ids])
+    data.append(["TRM", *(["SYN-TRM"] * 4)])
+    data.append(["TRM RCP", *(["SYN-TRM-RCP"] * 4)])
+    data.append(["Note", "x cut", "y cut", "x cut", "y cut"])
+    data.append(["site", "center", "center", "edge", "edge"])
+    data.append(["dist", 0, 0, 1, 1])
+    data.append(["POV", 1, 1, 2, 2])
+    data.append(["image no.", 1, 2, 3, 4])
+    noise = (-0.6, -0.2, 0.3, 0.7)
+    data.append(["WDC BCD (nm)", *[round(cd_center + value, 3) for value in noise]])
+    path = output / f"standardized_run_{run_number:02d}.xlsx"
+    workbook.save(path)
+    return path
+
+
 def generate_samples(output: Path) -> list[Path]:
     output.mkdir(parents=True,exist_ok=True); random.seed(20260717); made=[]
     for case in CASES:
@@ -62,6 +136,24 @@ def generate_samples(output: Path) -> list[Path]:
         if case=="versioned_same_name_v2": filename="versioned_same_name_changed.xlsx"
         path=output/filename; wb.save(path); made.append(path)
         if case=="with_image": png.unlink()
+    recipes = [
+        ("FAKE-RCP-A", 20.0, 40.0, 52.0),
+        ("FAKE-RCP-B", 35.0, 65.0, 58.0),
+        ("FAKE-RCP-C", 50.0, 90.0, 63.0),
+    ]
+    for run_number in range(1, 10):
+        recipe_code, pressure, n2_flow, cd_center = recipes[(run_number - 1) // 3]
+        jitter = (run_number % 3 - 1) * 0.8
+        made.append(
+            _standardized_recipe_sample(
+                output,
+                run_number,
+                recipe_code,
+                pressure + jitter,
+                n2_flow + jitter * 2,
+                cd_center + jitter * 0.4,
+            )
+        )
     (output/"corrupted.xlsx").write_text("SYNTHETIC CORRUPTED FILE",encoding="utf-8"); made.append(output/"corrupted.xlsx")
     return made
 

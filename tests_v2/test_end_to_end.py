@@ -13,13 +13,21 @@ from etch_data_tool.analysis import (
     variable_statistics,
 )
 from etch_data_tool.extract import extract_fields
-from etch_data_tool.generate_samples import generate_samples
+from etch_data_tool.generate_samples import generate_samples, _standardized_recipe_sample
 from etch_data_tool.pipeline import inspect_directory
 from etch_data_tool.import_service import import_directory
 from etch_data_tool.reader import file_hash, read_workbook
 from etch_data_tool.reports import export_tcad, write_reports
 from etch_data_tool.source_grid import source_window
 from etch_data_tool.source_grid import database_sheet_window, source_sync_state
+from etch_data_tool.recipe_analysis import (
+    analysis_ready_long,
+    analysis_ready_wide,
+    available_machines,
+    available_metrics,
+    available_recipes,
+    compare_recipes,
+)
 
 def test_generate_required_synthetic_cases(tmp_path):
     made=generate_samples(tmp_path); assert len(made)>=25
@@ -371,6 +379,206 @@ def test_streamlit_search_groups_sheet_and_uses_database_snapshot(tmp_path):
     app.run()
     assert not app.exception
     assert any("原始 Excel 已在匯入後變更" in item.value for item in app.warning)
+
+
+def test_standardized_five_sheet_adapter_preserves_domain_grain(tmp_path):
+    data = tmp_path / "data"
+    generate_samples(data)
+    result = inspect_directory(data)
+
+    runs = result["standardized_runs"]
+    assert len(runs) == 9
+    assert {item["recipe_code"] for item in runs} == {
+        "FAKE-RCP-A",
+        "FAKE-RCP-B",
+        "FAKE-RCP-C",
+    }
+    assert all(item["tool_version"] == "Gen-1" for item in runs)
+    assert len(result["standardized_recipe_steps"]) == 27
+    assert len(result["standardized_measurements"]) == 36
+    assert len(result["standardized_log_values"]) == 54
+    assert all(
+        item["raw_value"] is not None
+        for item in result["standardized_recipe_parameters"]
+    )
+    assert all(
+        item["raw_value"] is not None for item in result["standardized_measurements"]
+    )
+    pressure = next(
+        item
+        for item in result["standardized_recipe_parameters"]
+        if item["raw_parameter_name"] == "pressure (mTorr)"
+    )
+    assert pressure["normalized_parameter_name"] == "chamber_pressure"
+    assert pressure["source_cell"] == "B3"
+    measurement = result["standardized_measurements"][0]
+    assert measurement["normalized_metric_name"] == "wdc_bottom_cd"
+    assert measurement["source_sheet"] == "data"
+    assert measurement["source_cell"].startswith("B")
+    assert all(item["generated"] is False for item in result["standardized_links"])
+
+
+def test_same_machine_recipe_comparison_uses_independent_runs(tmp_path):
+    data = tmp_path / "data"
+    generate_samples(data)
+    database = tmp_path / "standardized.db"
+    import_result(inspect_directory(data), database, data)
+
+    machine = available_machines(database)[0]
+    recipes = available_recipes(database, machine)
+    metric = available_metrics(database, machine)[0]["metric"]
+    package = compare_recipes(database, machine, recipes, metric)
+
+    assert package["evidence_level"] == "探索性"
+    assert {item["independent_run_count"] for item in package["summary"]} == {3}
+    assert {item["raw_point_count"] for item in package["summary"]} == {12}
+    assert package["summary"][0]["run_median"] == 52.05
+    target = next(
+        item
+        for item in package["parameter_differences"]
+        if item["step_name"] == "fictional main"
+        and item["parameter"] == "chamber_pressure"
+    )
+    assert target["raw_delta"] == 30.0
+    assert target["operating_range_shift"] == 0.3
+    assert target["ranking_eligible"] is True
+    assert package["candidate_relations"]
+    assert all("不代表因果" in note or "run" in note for note in package["notes"])
+
+    long_rows = analysis_ready_long(database, machine, recipes, metric)
+    wide_rows = analysis_ready_wide(database, machine, recipes, metric)
+    assert len(long_rows) == 36
+    assert len(wide_rows) == 9
+    assert all(row["source_cell"] for row in long_rows)
+    assert all(f"outcome__{metric}__run_median" in row for row in wide_rows)
+
+
+def test_capability_range_parser_rejects_multi_range_notes():
+    from etch_data_tool.standardized import _range
+
+    assert _range("0-100 mTorr") == (0.0, 100.0, "mTorr")
+    assert _range("0-100 W (normal 20-80)") == (None, None, None)
+
+
+def test_capability_range_is_not_applied_across_incompatible_units(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    first = _standardized_recipe_sample(data, 1, "FAKE-RCP-A", 20, 40, 52)
+    second = _standardized_recipe_sample(data, 2, "FAKE-RCP-B", 35, 65, 58)
+    for path in (first, second):
+        workbook = load_workbook(path)
+        workbook["tool RCP"]["B2"] = "pressure (Pa)"
+        workbook.save(path)
+    result = inspect_directory(data)
+    assert not any(
+        issue["type"] == "standardized_parameter_out_of_range"
+        for issue in result["issues"]
+    )
+    database = tmp_path / "unit_mismatch.db"
+    import_result(result, database, data)
+    machine = available_machines(database)[0]
+    recipes = available_recipes(database, machine)
+    metric = available_metrics(database, machine)[0]["metric"]
+    package = compare_recipes(database, machine, recipes, metric)
+    target = next(
+        item
+        for item in package["parameter_differences"]
+        if item["step_name"] == "fictional main"
+        and item["parameter"] == "chamber_pressure"
+    )
+    assert target["unit"] == "Pa"
+    assert target["operating_range_shift"] is None
+    assert target["ranking_eligible"] is False
+
+
+def test_standardized_numeric_text_error_is_imported_with_warning(tmp_path):
+    data = tmp_path / "data"
+    generate_samples(data)
+    path = data / "standardized_run_01.xlsx"
+    workbook = load_workbook(path)
+    workbook["tool RCP"]["B4"] = "operator-note"
+    workbook.save(path)
+
+    result = inspect_directory(data)
+    field = next(
+        item
+        for item in result["standardized_recipe_parameters"]
+        if item["relative_path"] == "standardized_run_01.xlsx"
+        and item["source_cell"] == "B4"
+    )
+    assert field["raw_value"] == "operator-note"
+    assert field["numeric_value"] is None
+    assert any(
+        issue["type"] == "standardized_type_mismatch"
+        and issue.get("cell_coordinate") == "B4"
+        for issue in result["issues"]
+    )
+    database = tmp_path / "text_value.db"
+    import_result(result, database, data)
+    with connect_database(database, readonly=True) as connection:
+        stored = connection.execute(
+            "SELECT raw_value,numeric_value FROM standardized_recipe_parameters "
+            "WHERE source_cell='B4' AND raw_value='operator-note'"
+        ).fetchone()
+    assert stored == ("operator-note", None)
+
+
+def test_standardized_multiple_main_rows_fail_closed(tmp_path):
+    data = tmp_path / "data"
+    generate_samples(data)
+    path = data / "standardized_run_01.xlsx"
+    workbook = load_workbook(path)
+    main = workbook["main"]
+    main.append(list(main.iter_rows(min_row=2, max_row=2, values_only=True))[0])
+    workbook.save(path)
+
+    result = inspect_directory(data)
+    records = [
+        item
+        for item in result["standardized_runs"]
+        if item["relative_path"] == "standardized_run_01.xlsx"
+    ]
+    assert len(records) == 2
+    assert not any(
+        item["relative_path"] == "standardized_run_01.xlsx"
+        for item in result["standardized_recipe_parameters"]
+    )
+    assert any(
+        item["relative_path"] == "standardized_run_01.xlsx"
+        for item in result["fields"]
+    )
+    assert any(
+        issue["type"] == "standardized_ambiguous_detail_assignment"
+        and issue["file"] == "standardized_run_01.xlsx"
+        for issue in result["issues"]
+    )
+    assert any(
+        issue["type"] == "standardized_duplicate_external_run_id"
+        for issue in result["issues"]
+    )
+    database = tmp_path / "duplicate_run.db"
+    report = import_result(result, database, data)
+    assert report["standardized_runs"] == 10
+
+
+def test_streamlit_recipe_comparison_page_loads_and_exports(tmp_path):
+    from streamlit.testing.v1 import AppTest
+
+    data = tmp_path / "data"
+    data.mkdir()
+    _standardized_recipe_sample(data, 1, "FAKE-RCP-A", 20, 40, 52)
+    _standardized_recipe_sample(data, 2, "FAKE-RCP-B", 35, 65, 58)
+    database = tmp_path / "recipe_app.db"
+    import_directory(data, database)
+    app_path = Path(__file__).parents[1] / "src" / "etch_data_tool" / "app.py"
+
+    app = AppTest.from_file(str(app_path), default_timeout=30).run()
+    app.sidebar.text_input[0].set_value(str(database)).run()
+    app.sidebar.radio[0].set_value(app.sidebar.radio[0].options[2]).run()
+    assert not app.exception
+    assert any(item.value == "Recipe 比較" for item in app.header)
+    assert len(app.get("download_button")) == 2
+    assert any("不證明因果" in item.value for item in app.warning)
 
 
 def test_streamlit_inline_review_page_loads_without_csv(tmp_path):

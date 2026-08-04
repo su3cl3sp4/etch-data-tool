@@ -1,5 +1,19 @@
 # Data Model
 
+## 0.7 標準格式領域表
+
+標準格式會保留原有通用 raw/block 架構，另外建立可跨分頁分析的領域長表：
+
+- `standardized_runs`：一列是一個獨立實驗 run，含 node/layer、lot/wafer、Recipe 與完整機台識別。
+- `tool_model_capabilities`：機台 model/version 的參數能力或合理範圍。
+- `standardized_recipe_steps`：Recipe 的有序步驟定義。
+- `standardized_recipe_parameters`：一列是一個 `run + step + parameter` 的實際值。
+- `standardized_measurements`：一列是一個 `run + TEM sample + metric + replicate` 的量測值。
+- `standardized_log_signals`：log 訊號與規則定義；`standardized_log_values` 儲存非空時間點。
+- `standardized_links`：main 中的連結及系統產生的來源工作表入口。
+
+分析粒度必須由 `standardized_measurements → standardized_runs` 回到獨立 run；同一 run 內多個 TEM site/image 是原始量測點，不是多個獨立實驗。`step_name + normalized_parameter_name + unit` 才是一個可比較的 Recipe feature，不能把不同 step 的 pressure 合併。
+
 核心追溯鏈：`source_files → workbook_versions → sheets → detected_blocks → data_nodes → extracted_fields`。圖片連至 sheet；validation issue 與 import run 相連。
 
 `detected_blocks.data_json` 保存該版本匯入當下的區塊矩陣。搜尋預覽從這份不可變快照重建工作表網格，不直接讀取可能已被修改的 Excel。來源檔目前 Hash 與 `workbook_versions.sha256` 不一致時，介面維持舊快照並要求重新匯入；新內容會建立下一個 `version_number`，舊版不覆蓋。

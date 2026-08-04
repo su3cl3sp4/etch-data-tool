@@ -1,4 +1,22 @@
 fields:
+  rf_power_2mhz: {aliases: [RF 2m Hz, RF 2MHz, 2M Hz power, 2MHz power], expected_type: number}
+  rf_power_27mhz: {aliases: [RF 27m Hz, RF 27MHz, 27M Hz power, 27MHz power], expected_type: number}
+  cw_duty: {aliases: [CW, CW (%)], expected_type: number}
+  cw2_duty: {aliases: [CW2, CW2 (%)], expected_type: number}
+  n2_flow: {aliases: [N2, N2 flow], expected_type: number}
+  o2_flow: {aliases: [O2, O2 flow], expected_type: number}
+  cf4_flow: {aliases: [CF4, CF4 flow], expected_type: number}
+  c4f8_flow: {aliases: [C4F8, C4F8 flow], expected_type: number}
+  c4f6_flow: {aliases: [C4F6, C4F6 flow], expected_type: number}
+  ch3f_flow: {aliases: [CH3F, CH3F flow], expected_type: number}
+  cos_flow: {aliases: [COS, COS flow], expected_type: number}
+  h2_flow: {aliases: [H2, H2 flow], expected_type: number}
+  ar_flow: {aliases: [Ar, Ar flow], expected_type: number}
+  he_flow: {aliases: [He, He flow], expected_type: number}
+  tesc_temperature: {aliases: [TESC, TESC temperature], expected_type: number}
+  miesc_temperature: {aliases: [miESC, miESC temperature], expected_type: number}
+  wdc_thickness: {aliases: [WDC thickness, thickness], expected_type: number}
+  wdc_bottom_cd: {aliases: [WDC BCD, WDC bottom CD], expected_type: number}
   experiment_id: {aliases: [Experiment ID, Run ID, 實驗編號]}
   recipe_id: {aliases: [Recipe ID, Recipe Name, 配方編號]}
   recipe_version: {aliases: [Recipe Version, Version, 配方版本]}

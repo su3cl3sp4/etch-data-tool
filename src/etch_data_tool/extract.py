@@ -12,6 +12,14 @@ from .config import load_yaml
 from .models import Block, ExtractedField
 
 UNIT = re.compile(r"(?:\(([^)]+)\)|\[([^]]+)\]|_([a-zA-Z簞弮]+))\s*$")
+UNIT_TOKEN = (
+    r"(?:nm|um|\u03bcm|mm|cm|ms|sec|s|min|h|sccm|slm|mTorr|Torr|Pa|kPa|"
+    r"W|kW|mV|V|mA|A|\u00b0C|C|degree|deg|\u00b0|%|rpm)"
+)
+SAFE_UNIT = re.compile(
+    rf"(?:\(({UNIT_TOKEN})\)|\[({UNIT_TOKEN})\]|_({UNIT_TOKEN}))\s*$",
+    re.IGNORECASE,
+)
 NUMBER_TEXT = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 IDENTIFIER_NAME = re.compile(
     r"(?:^|[\s_\-/])(id|no|number|index|lot|wafer|sample|run|step)(?:$|[\s_\-/])|"
@@ -27,7 +35,7 @@ NOTE_NAME = re.compile(
 
 def _clean(name: Any) -> tuple[str, str | None]:
     text = unicodedata.normalize("NFKC", str(name)).strip().replace("\n", " ")
-    match = UNIT.search(text)
+    match = SAFE_UNIT.search(text)
     unit = next((group for group in match.groups() if group), None) if match else None
     if match:
         text = text[: match.start()].strip(" _-")
@@ -50,6 +58,12 @@ def _mapping(name: str, config_dir=None) -> str:
         if key in normalized_candidates:
             return standard
     return name.lower().replace(" ", "_")
+
+
+def normalize_field_name(name: Any, config_dir=None) -> tuple[str, str | None]:
+    """Return a configuration-driven field name and an optional unit from its label."""
+    cleaned, unit = _clean(name)
+    return _mapping(cleaned, config_dir), unit
 
 
 def _is_configured_field(name: str, config_dir=None) -> bool:

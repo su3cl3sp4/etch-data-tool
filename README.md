@@ -2,7 +2,25 @@
 
 第一版離線工具，用來探索格式不一致的研發 Excel。專案不含真實公司資料；內附資料全部標示為 `SYNTHETIC TEST DATA — NOT REAL PROCESS DATA`。FTV、VB 等文字僅用於測試可設定分類器，不代表任何真實欄位或參數。
 
-目前版本為 `0.6.1`。繁體中文完整說明請閱讀：`V0.6_新功能與詳細操作手冊.txt`。
+目前版本為 `0.7.0`。一般操作可先閱讀 `V0.6_新功能與詳細操作手冊.txt`；標準格式與 Recipe 比較請閱讀 [`docs/STANDARDIZED_RECIPE_ANALYSIS.md`](docs/STANDARDIZED_RECIPE_ANALYSIS.md)。
+
+## 標準格式與同機台 Recipe 比較
+
+0.7.0 可直接辨識由 `main`、`tool model`、`tool RCP`、`log`、`data` 組成的標準活頁簿，分別保存實驗 run、機台能力範圍、Recipe step、log 時序與 TEM/CD 結果。匯入後在 Streamlit 側欄選擇「Recipe 比較」，即可：
+
+- 僅在相同 node、layer、機台廠牌／型號／版本、tool ID 與 chamber 內比較 Recipe。
+- 區分獨立 run 數與 TEM 原始量測點數，避免誇大樣本量。
+- 找出各 step 中差異最大的參數；有機台合理範圍時顯示 operating-range shift。
+- 查看 run-level TEM/CD 趨勢及精確的來源檔案、分頁、儲存格。
+- 下載每個 TEM 點一列的 long CSV，或每個獨立 run 一列的 wide CSV，交給公司內部分析軟體。
+
+所有統計均標示為探索性關聯，不代表因果。範例資料完全虛構，可用以下指令產生 9 份同機台、多 Recipe 的五分頁測試檔：
+
+```powershell
+python -m etch_data_tool generate-samples --output .\sample_data
+python -m etch_data_tool import .\sample_data --database .\data\etch_data.db --output .\output\import
+python -m streamlit run src\etch_data_tool\app.py --server.address 127.0.0.1
+```
 
 ## Windows PowerShell 安裝
 
