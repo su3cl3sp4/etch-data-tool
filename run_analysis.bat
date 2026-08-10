@@ -10,6 +10,6 @@ if exist ".venv\Scripts\python.exe" (
 
 if errorlevel 1 (
     echo.
-    echo Startup failed. Install the project first by following V0.6_新功能與詳細操作手冊.txt.
+    echo Startup failed. Install the project first by following README_OFFLINE.md.
     pause
 )

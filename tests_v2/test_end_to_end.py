@@ -28,6 +28,7 @@ from etch_data_tool.recipe_analysis import (
     available_recipes,
     compare_recipes,
 )
+from etch_data_tool.engineer_workflow import search_standardized_runs
 
 def test_generate_required_synthetic_cases(tmp_path):
     made=generate_samples(tmp_path); assert len(made)>=25
@@ -561,7 +562,7 @@ def test_standardized_multiple_main_rows_fail_closed(tmp_path):
     assert report["standardized_runs"] == 10
 
 
-def test_streamlit_recipe_comparison_page_loads_and_exports(tmp_path):
+def test_streamlit_standardized_search_uses_three_step_navigation(tmp_path):
     from streamlit.testing.v1 import AppTest
 
     data = tmp_path / "data"
@@ -574,14 +575,48 @@ def test_streamlit_recipe_comparison_page_loads_and_exports(tmp_path):
 
     app = AppTest.from_file(str(app_path), default_timeout=30).run()
     app.sidebar.text_input[0].set_value(str(database)).run()
-    app.sidebar.radio[0].set_value(app.sidebar.radio[0].options[2]).run()
     assert not app.exception
-    assert any(item.value == "Recipe 比較" for item in app.header)
-    assert len(app.get("download_button")) == 2
-    assert any("不證明因果" in item.value for item in app.warning)
+    assert app.sidebar.radio[0].options == ["搜尋實驗", "選取與匯出", "匯入資料"]
+    assert any(item.value == "搜尋實驗" for item in app.header)
+    next(
+        item for item in app.text_input if item.label == "搜尋 Recipe code 或 main 資訊"
+    ).set_value("FAKE-RCP-A").run()
+    assert not app.exception
+    assert any(item.value == "標準模板內容" for item in app.subheader)
+    detail_radios = [item for item in app.radio if item.label == "查看分頁"]
+    assert len(detail_radios) == 1
+    assert detail_radios[0].options == ["main", "tool model", "tool RCP", "log", "data"]
 
 
-def test_streamlit_inline_review_page_loads_without_csv(tmp_path):
+def test_streamlit_xy_selection_page_loads_only_numeric_x_y_choices(tmp_path):
+    from streamlit.testing.v1 import AppTest
+
+    data = tmp_path / "data"
+    data.mkdir()
+    _standardized_recipe_sample(data, 1, "FAKE-RCP-A", 20, 40, 52)
+    database = tmp_path / "xy_app.db"
+    import_directory(data, database)
+    run_id = int(search_standardized_runs(database, "SYN-RUN-01")[0]["_run_id"])
+    app_path = Path(__file__).parents[1] / "src" / "etch_data_tool" / "app.py"
+
+    app = AppTest.from_file(str(app_path), default_timeout=30).run()
+    app.sidebar.text_input[0].set_value(str(database)).run()
+    app.session_state["selection_database"] = (
+        f"{database.resolve()}|{database.stat().st_ctime_ns}"
+    )
+    app.session_state["selected_standardized_runs"] = [run_id]
+    app.sidebar.radio[0].set_value("選取與匯出").run()
+
+    assert not app.exception
+    assert any(item.value == "選取與匯出" for item in app.header)
+    assert [item.label for item in app.multiselect] == [
+        "X：Recipe 輸入參數",
+        "Y：TEM／量測結果",
+    ]
+    assert all(item.options for item in app.multiselect)
+
+
+def test_streamlit_hides_database_management_pages_from_primary_navigation(tmp_path):
     from openpyxl import Workbook
     from streamlit.testing.v1 import AppTest
 
@@ -597,9 +632,7 @@ def test_streamlit_inline_review_page_loads_without_csv(tmp_path):
 
     app = AppTest.from_file(str(app_path), default_timeout=15).run()
     app.sidebar.text_input[0].set_value(str(database)).run()
-    app.sidebar.radio[0].set_value("確認與修正").run()
-    next(
-        item for item in app.text_input if item.label == "先找要修正的欄位或內容"
-    ).set_value("N2").run()
     assert not app.exception
-    assert any("只勾選「儲存」的列" in item.value for item in app.caption)
+    assert app.sidebar.radio[0].options == ["搜尋實驗", "選取與匯出", "匯入資料"]
+    for hidden in ("變數關係", "Recipe 比較", "確認與修正", "系統資訊"):
+        assert hidden not in app.sidebar.radio[0].options

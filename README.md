@@ -1,20 +1,22 @@
 # Etch Data Tool — Synthetic-first Offline Excel ETL
 
-第一版離線工具，用來探索格式不一致的研發 Excel。專案不含真實公司資料；內附資料全部標示為 `SYNTHETIC TEST DATA — NOT REAL PROCESS DATA`。FTV、VB 等文字僅用於測試可設定分類器，不代表任何真實欄位或參數。
+本機離線工具，用來匯入、搜尋與匯出研發 Excel。0.8 的工程師主流程以標準五分頁模板為核心；專案不含真實公司資料，內附資料全部標示為 `SYNTHETIC TEST DATA — NOT REAL PROCESS DATA`。FTV、VB 等文字僅用於測試可設定分類器，不代表任何真實欄位或參數。
 
-目前版本為 `0.7.0`。一般操作可先閱讀 `V0.6_新功能與詳細操作手冊.txt`；標準格式與 Recipe 比較請閱讀 [`docs/STANDARDIZED_RECIPE_ANALYSIS.md`](docs/STANDARDIZED_RECIPE_ANALYSIS.md)。
+目前版本為 `0.8.0`。一般工程師先閱讀 [`docs/SIMPLIFIED_ENGINEER_WORKFLOW.md`](docs/SIMPLIFIED_ENGINEER_WORKFLOW.md)；標準格式、欄位意義與分析限制請閱讀 [`docs/STANDARDIZED_RECIPE_ANALYSIS.md`](docs/STANDARDIZED_RECIPE_ANALYSIS.md)。
 
-## 標準格式與同機台 Recipe 比較
+## 0.8 簡化工程師流程
 
-0.7.0 可直接辨識由 `main`、`tool model`、`tool RCP`、`log`、`data` 組成的標準活頁簿，分別保存實驗 run、機台能力範圍、Recipe step、log 時序與 TEM/CD 結果。匯入後在 Streamlit 側欄選擇「Recipe 比較」，即可：
+0.8.0 的主介面只保留三個頁面：
 
-- 僅在相同 node、layer、機台廠牌／型號／版本、tool ID 與 chamber 內比較 Recipe。
-- 區分獨立 run 數與 TEM 原始量測點數，避免誇大樣本量。
-- 找出各 step 中差異最大的參數；有機台合理範圍時顯示 operating-range shift。
-- 查看 run-level TEM/CD 趨勢及精確的來源檔案、分頁、儲存格。
-- 下載每個 TEM 點一列的 long CSV，或每個獨立 run 一列的 wide CSV，交給公司內部分析軟體。
+- **搜尋實驗**：用 Recipe code、Experiment ID、Lot、Wafer、站點或機台資訊搜尋 `main`。
+- **選取與匯出**：勾選實驗，再指定數值 Recipe 參數為 X、TEM／量測結果為 Y。
+- **匯入資料**：選擇標準 Excel 資料夾並匯入；內容未改變的檔案會自動跳過。
 
-所有統計均標示為探索性關聯，不代表因果。範例資料完全虛構，可用以下指令產生 9 份同機台、多 Recipe 的五分頁測試檔：
+標準活頁簿由 `main`、`tool model`、`tool RCP`、`log`、`data` 組成。搜尋結果依 `main` 的人類可讀欄位顯示；選定實驗後，可在畫面上點選五個分頁查看資料庫中的匯入版本，或直接開啟來源 Excel 到對應位置。Hash、資料庫 ID、版本鍵與其他技術欄位不會出現在主要介面。
+
+X 的身分是 `Recipe step + 標準參數名稱 + 單位`，避免不同步驟或不同單位被誤合併。Y 是 `data` 分頁中的 TEM／量測數值；同一 run 有多個量測點時，寬表預設取中位數，但原始點完整保留。系統不補缺值，也不把觀察到的關聯解讀成因果。
+
+範例資料完全虛構，可用以下指令產生 9 份同機台、多 Recipe 的五分頁測試檔：
 
 ```powershell
 python -m etch_data_tool generate-samples --output .\sample_data
@@ -32,7 +34,7 @@ python -m pip install --upgrade pip
 pip install -e ".[dev]"
 ```
 
-## 完整操作
+## 開發者驗證指令
 
 ```powershell
 python -m etch_data_tool generate-samples --output .\sample_data
@@ -46,15 +48,13 @@ python -m etch_data_tool export-tcad .\sample_data --output .\output\tcad
 python -m streamlit run src\etch_data_tool\app.py --server.address 127.0.0.1
 ```
 
-## 多維搜尋、趨勢與人工回寫
+## 搜尋、來源連結與版本同步
 
-介面可全文搜尋氣體名稱、站點、Recipe、工作表或結論文字，並用第二個「同分頁相關字」找出同一工作表同時包含兩個概念的結果。結果以工作表分組，同分頁的命中儲存格會一起顯示。
+「搜尋實驗」只搜尋標準格式 `main` 中工程師會使用的資訊，例如 Recipe code、Experiment ID、Lot、Wafer、站點、layer、機台型號、tool ID 與 chamber。結果表可以直接勾選要交給分析軟體的實驗，不顯示 Hash 或內部資料庫欄位。
 
-「變數關係」只列出有實際數值的量測欄位。先選 X 軸後，Y 軸只會出現確實與 X 同列的欄位，並標示交集筆數，避免選完才得到查無結果。
+選定一筆實驗後，畫面以接近標準模板的順序顯示 `main`，並提供 `main`、`tool model`、`tool RCP`、`log`、`data` 五個分頁。每個分頁都可查看資料庫快照；在 Windows 上按「在 Excel 開啟」可回到原始工作表與儲存格。
 
-表格前方的分類欄、識別欄與合併儲存格會保留為 `dimension`；高數值密度欄或字典中預期為數字的欄位才列為 `measure`。若分類欄沒有表頭，介面顯示「分類欄 A／B／C」，不會用第一筆分類內容當成變數名稱。
-
-預覽固定讀取資料庫中的匯入快照，不直接讀取目前 Excel。若來源檔在匯入後被修改，畫面會警告但仍顯示舊版資料庫內容，直到使用者重新匯入並建立新版本。Windows 主機可用「在 Excel 開啟」直接定位到命中儲存格；來源未同步時按鈕會停用。
+畫面固定讀取資料庫中的匯入版本，不會偷偷改讀磁碟上較新的 Excel。來源 Excel 被修改後，系統會提示不同步並停用來源開啟按鈕；回到「匯入資料」重新匯入後，搜尋與預覽才會切換到新版本。
 
 ## 多步驟 Recipe 與長文字
 
@@ -66,17 +66,9 @@ python -m streamlit run src\etch_data_tool\app.py --server.address 127.0.0.1
 - 搜尋長文字中的詞彙時，先顯示命中的步驟卡；需要上下文時，再展開同一區塊的全部步驟。
 - 每張卡仍保留原始檔案、工作表、列號與儲存格，可以回到 Excel 核對。
 
-若多個 Step 全部塞在同一個儲存格，0.5 會先把整格安全保存為一段 note，不會擅自切割。要拆成多個步驟，需先在公司內確認固定分隔規則，例如 `Step 1:`、`Step 2:`，再加入可設定解析器。
+若多個 Step 全部塞在同一個儲存格，系統會先把整格安全保存為一段 note，不會擅自切割。要拆成多個步驟，需先在公司內確認固定分隔規則，例如 `Step 1:`、`Step 2:`，再加入可設定解析器。
 
-一般人工確認直接在「確認與修正」頁勾選資料列，修改標準欄位、標準值或單位後儲存。大量離線校正仍可使用進階 CSV round-trip：
-
-```powershell
-python -m etch_data_tool export-review --database .\data\etch_data.db --output .\output\review.csv --text N2
-# 修改 proposed_*、action、reviewer_note 後：
-python -m etch_data_tool apply-review --database .\data\etch_data.db --input .\output\review.csv --reviewer your_name
-```
-
-`action` 可填 `keep`、`approve`、`update`。程式會核對檔案 Hash、版本、工作表、Block、座標與原始值；來源資訊不一致時拒絕更新。每次修改都寫入 `field_edit_history`，不覆蓋原始欄名與原始值。
+標準五分頁資料的更正方式是：從查詢畫面開啟來源 Excel、在原始位置修正並儲存，再到「匯入資料」重新匯入。資料庫會建立新版並保留舊版追溯，不在主要介面中另外維護一套容易與 Excel 不同步的數值。
 
 清除測試輸出：
 
@@ -86,18 +78,19 @@ Remove-Item -Recurse -Force .\sample_data\*.xlsx -ErrorAction SilentlyContinue
 Remove-Item -Force .\data\*.db -ErrorAction SilentlyContinue
 ```
 
-## 白天帶入真實 Excel
+## 公司內正式導入
 
 1. 在公司內部建立一個不納入 Git 的資料夾，例如 `internal_input`。
-2. 先備份來源，只放少量已獲授權的 `.xlsx`。
-3. 先執行 `inspect`，檢查 unknown、low confidence、區塊範圍與來源座標。
-4. 依公司內部確認結果修改 `config/field_dictionary.yaml`、`process_keywords.yaml`、`unit_mappings.yaml`。
-5. 再執行 `import`。相同 Hash 會跳過，同路徑內容變更會建立新版本。
-6. 不要把真實輸入、SQLite 或 output 提交到 Git。
+2. 先備份來源，只放少量已獲授權且符合標準五分頁格式的 `.xlsx`。
+3. 執行 `run_analysis.bat`，從「匯入資料」匯入該資料夾。
+4. 到「搜尋實驗」抽查 Recipe code、`main` 欄位、五個明細分頁與原始 Excel 連結。
+5. 勾選少量 run，在「選取與匯出」核對 X/Y、單位、缺值與原始長表，再逐步擴大批次。
+6. 只有同義欄位或單位規則需要調整時，才由維護者在公司內修改設定檔並重新匯入。
+7. 不要把真實輸入、SQLite、分析 ZIP 或 output 提交到 Git。
 
-### 從 0.3／0.4／0.5 升級到 0.6
+### 從 0.7 升級到 0.8
 
-0.6 改變搜尋的版本選擇、資料庫快照預覽與介面內更正流程。第一次驗證請保留舊資料庫備份，改用新的資料庫檔名重新匯入，例如 `data/etch_data_v060.db`。確認結果後再決定正式切換，避免覆蓋既有人工確認紀錄。
+0.8 將主介面收斂為標準模板搜尋、X/Y 匯出與匯入三頁。既有資料庫可繼續使用；第一次驗證仍建議保留舊資料庫備份，並以標準五分頁範例確認 Recipe code 搜尋、來源連結及 X/Y 匯出結果。
 
 程式不呼叫外部 API、不做 OCR、不分析 TEM 圖片內容，也不修改來源 Excel。圖片只保留工作表、數量、錨點、大小及格式。
 
@@ -105,12 +98,13 @@ Remove-Item -Force .\data\*.db -ErrorAction SilentlyContinue
 
 1. 執行 `run_analysis.bat`。
 2. 到「匯入資料」，貼上 Excel 資料夾路徑並按「開始匯入」。
-3. 到「搜尋資料」，輸入 N2、站點、Recipe 或量測名稱。
-4. 選擇一個工作表，查看全部命中欄位與資料庫快照；黃色儲存格就是命中位置。
-5. 需要回到原始資料時，按「在 Excel 開啟」直接定位；若來源已變更則先重新匯入。
-6. 需要修改欄位定義時，到「確認與修正」直接勾選、編輯並儲存。
+3. 到「搜尋實驗」，輸入 Recipe code、Experiment ID、Lot、Wafer、站點或機台資訊。
+4. 勾選需要分析的實驗；也可逐筆查看 `main`，再點選 `tool model`、`tool RCP`、`log` 或 `data`。
+5. 到「選取與匯出」，選擇 X Recipe 參數與 Y TEM／量測結果。
+6. 按「建立預覽與下載」，核對一 run 一列的資料與原始點，再下載 `selected_experiment_xy_package.zip` 交給公司內部分析軟體。
+7. 發現資料錯誤時回到來源 Excel 修正，再重新匯入。
 
-Hash、版本、Block ID 與信心分數預設不顯示；只有在「進階技術資訊」或「系統資訊」中才會出現。
+ZIP 內含 `ml_xy_wide.csv`、`selected_raw_long.csv`、`variable_dictionary.csv` 與 `README.txt`。`META__` 是識別欄位、`X__` 是 Recipe 輸入、`Y__` 是量測輸出；主要匯出不含 Hash 或內部資料庫 ID。
 
 ## 資料品質原則
 
@@ -118,4 +112,4 @@ Hash、版本、Block ID 與信心分數預設不顯示；只有在「進階技�
 
 ## 小團隊多人使用
 
-建議由一台固定電腦執行 Streamlit 與 SQLite，其他同事透過瀏覽器查詢。SQLite 使用 WAL，查詢可與單一匯入交易並行；同時發起的匯入會依序等待。不要讓多台電腦直接操作網路磁碟上的 SQLite 檔。需要多台應用主機、頻繁同時寫入或更細權限時，應遷移 PostgreSQL。詳見 `docs/OPERATIONS.md`。
+`run_analysis.bat` 預設只允許本機連線。若要讓其他同事透過瀏覽器使用，請由公司 IT 核准一台固定服務主機、網路規則、身分驗證與備份方式，再部署 Streamlit 與 SQLite；不要讓多台電腦直接操作網路磁碟上的 SQLite 檔。SQLite 使用 WAL，查詢可與單一匯入交易並行；需要多台應用主機、頻繁同時寫入或更細權限時，應遷移 PostgreSQL。遠端使用者按「開啟 Excel」只會在服務主機開啟，因此應複製介面顯示的 UNC／核准共享路徑，在自己的電腦開啟。詳見 `docs/OPERATIONS.md`。

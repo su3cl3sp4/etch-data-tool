@@ -1,6 +1,6 @@
 # Data Model
 
-## 0.7 標準格式領域表
+## 0.8 標準格式領域表與 X/Y 匯出
 
 標準格式會保留原有通用 raw/block 架構，另外建立可跨分頁分析的領域長表：
 
@@ -13,6 +13,16 @@
 - `standardized_links`：main 中的連結及系統產生的來源工作表入口。
 
 分析粒度必須由 `standardized_measurements → standardized_runs` 回到獨立 run；同一 run 內多個 TEM site/image 是原始量測點，不是多個獨立實驗。`step_name + normalized_parameter_name + unit` 才是一個可比較的 Recipe feature，不能把不同 step 的 pressure 合併。
+
+工程師選取實驗後，匯出資料包採以下公開契約：
+
+- `ml_xy_wide.csv`：每個獨立 run 一列；識別欄以 `META__`、Recipe 輸入以 `X__`、TEM／量測輸出以 `Y__` 開頭。
+- X 的身分為 `step_index + step_name + normalized_parameter_name + unit`；同一 run 的相同重複值只保留一次，互相衝突的重複值在寬表留白並警告，原始列仍全部保留。
+- Y 的身分為 `normalized_metric_name + unit`；同一 run 的多個 TEM 點預設取中位數，也可明確選擇平均、最小或最大值。
+- `selected_raw_long.csv` 保留每個被選取的 X/Y 原始值、可解析數值、單位、來源檔案、分頁與儲存格。
+- `variable_dictionary.csv` 說明每個匯出欄位的 X/Y 角色、名稱、step、單位、覆蓋率與聚合方法。
+
+匯出不含 SHA、資料庫 ID、run key 或 input path；缺值保持空白，不自動補值。這些資料是後續分析輸入，不代表參數與結果具有因果關係。
 
 核心追溯鏈：`source_files → workbook_versions → sheets → detected_blocks → data_nodes → extracted_fields`。圖片連至 sheet；validation issue 與 import run 相連。
 

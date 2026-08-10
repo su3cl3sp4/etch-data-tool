@@ -160,6 +160,10 @@ CREATE INDEX IF NOT EXISTS idx_issues_run ON validation_issues(import_run_id, is
 CREATE INDEX IF NOT EXISTS idx_standard_runs_tool ON standardized_runs(
   tool_brand, tool_model, tool_version, tool_id, chamber, recipe_code
 );
+CREATE INDEX IF NOT EXISTS idx_standard_runs_version ON standardized_runs(workbook_version_id);
+CREATE INDEX IF NOT EXISTS idx_standard_runs_recipe ON standardized_runs(recipe_code);
+CREATE INDEX IF NOT EXISTS idx_standard_runs_external ON standardized_runs(external_run_id);
+CREATE INDEX IF NOT EXISTS idx_standard_runs_lot_wafer ON standardized_runs(lot_id, wafer_id);
 CREATE INDEX IF NOT EXISTS idx_standard_links_run ON standardized_links(run_id, link_type);
 CREATE INDEX IF NOT EXISTS idx_capabilities_model ON tool_model_capabilities(
   tool_model, tool_version, normalized_parameter_name

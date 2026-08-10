@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.0 — 2026-08-10
+
+- 主介面收斂為「搜尋實驗」、「選取與匯出」、「匯入資料」三頁，移除工程師日常流程中的通用資料庫與技術管理資訊。
+- 搜尋直接使用標準模板 `main` 欄位，可依 Recipe code、Experiment ID、Lot、Wafer、站點、layer 或機台資訊找到實驗。
+- 實驗明細以標準模板順序顯示，並可點選 `main`、`tool model`、`tool RCP`、`log`、`data` 查看匯入快照及開啟來源 Excel。
+- 查詢畫面不顯示 Hash、內部資料庫 ID 或版本鍵；來源 Excel 被修改後仍以資料庫版本為準，重新匯入後才更新。
+- 新增勾選實驗與 X/Y 變數流程：X 為數值 Recipe 參數，且以 step、標準參數名稱與單位區分；Y 為 TEM／量測數值。
+- 新增單鍵 ZIP 匯出：`ml_xy_wide.csv`、`selected_raw_long.csv`、`variable_dictionary.csv`、`README.txt`。
+- 寬表每個獨立 run 一列，欄位以 `META__`、`X__`、`Y__` 區分；同 run 多個 Y 點預設取中位數，原始點仍完整保存在長表。
+- 同一 run 的重複 X 若數值一致只保留一次；若互相衝突則寬表留白並警告，不產生原始 Excel 中不存在的中間值。
+- 不進行缺值填補、不把 TEM 點誤計為獨立 run，也不將觀察關聯解讀為因果。
+- 標準模板更正流程統一為「修改來源 Excel → 重新匯入」，避免資料庫顯示與原始檔案不同步。
+
 ## 0.7.0 — 2026-08-05
 
 - 新增五分頁標準格式解析器：`main`、`tool model`、`tool RCP`、`log`、`data`。

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import inspect
 import json
 import tempfile
-from typing import cast
+from typing import Any, cast
 
 import pandas as pd
 import streamlit as st
@@ -22,6 +23,19 @@ from etch_data_tool.analysis import (
 )
 from etch_data_tool.database import connect_database, initialize_database
 from etch_data_tool.excel_launcher import open_excel_at_cell
+from etch_data_tool.engineer_workflow import (
+    DETAIL_TABS,
+    Y_AGGREGATIONS,
+    build_xy_export,
+    detail_grid,
+    detail_source_location,
+    search_standardized_runs,
+    selected_standardized_runs,
+    standardized_run_count,
+    standardized_run_detail,
+    xy_export_zip,
+    xy_variable_catalog,
+)
 from etch_data_tool.import_service import import_directory
 from etch_data_tool.recipe_analysis import (
     analysis_ready_long,
@@ -34,10 +48,48 @@ from etch_data_tool.recipe_analysis import (
     machine_label,
 )
 from etch_data_tool.source_grid import (
+    SourceSyncState,
     database_sheet_window,
     source_sync_state,
     style_source_window,
 )
+
+
+@st.cache_resource(show_spinner=False)
+def _prepare_database(database_path: str) -> bool:
+    """Apply schema migrations once per database path, not on every UI query rerun."""
+    initialize_database(Path(database_path))
+    return True
+
+
+def _stretch_kwargs(element: Any) -> dict[str, object]:
+    """Use the non-deprecated full-width argument supported by this Streamlit version."""
+    try:
+        width = inspect.signature(element).parameters["width"]
+    except (KeyError, TypeError, ValueError):
+        return {"use_container_width": True}
+    return {"width": "stretch"} if isinstance(width.default, str) else {"use_container_width": True}
+
+
+@st.cache_data(show_spinner=False, max_entries=256)
+def _cached_source_sync(
+    source_path: str,
+    imported_sha256: str,
+    file_size: int | None,
+    modified_ns: int | None,
+) -> SourceSyncState:
+    """Hash a source workbook only when its path, size or modified time changes."""
+    del file_size, modified_ns
+    return source_sync_state(Path(source_path), imported_sha256)
+
+
+def _source_sync(source_path: Path, imported_sha256: str) -> SourceSyncState:
+    try:
+        stat = source_path.stat()
+        size, modified_ns = stat.st_size, stat.st_mtime_ns
+    except OSError:
+        size, modified_ns = None, None
+    return _cached_source_sync(str(source_path), imported_sha256, size, modified_ns)
 
 
 def _count(database: Path, table: str) -> int:
@@ -125,7 +177,7 @@ def _render_step_card(step: dict[str, object]) -> None:
                         }
                     ]
                 ),
-                width="stretch",
+                **_stretch_kwargs(st.dataframe),
                 hide_index=True,
             )
 
@@ -197,7 +249,7 @@ def _search_page(database: Path) -> None:
         if related_text and field_matches_text(record, related_text)
     ]
     source_path = Path(str(first.get("input_path") or "")) / str(first["relative_path"])
-    sync = source_sync_state(source_path, str(first["sha256"]))
+    sync = _source_sync(source_path, str(first["sha256"]))
     if sync.status == "synchronized":
         st.caption(sync.message)
     else:
@@ -273,7 +325,7 @@ def _search_page(database: Path) -> None:
     if display.empty:
         st.info("關鍵字符合檔名或工作表名稱；沒有特定儲存格需要標示。")
     else:
-        st.dataframe(display, width="stretch", hide_index=True, height=280)
+        st.dataframe(display, **_stretch_kwargs(st.dataframe), hide_index=True, height=280)
 
     matched_step_nodes = list(
         dict.fromkeys(
@@ -335,7 +387,7 @@ def _search_page(database: Path) -> None:
         )
         st.dataframe(
             style_source_window(window),
-            width="stretch",
+            **_stretch_kwargs(st.dataframe),
             height=min(820, 120 + len(window.frame) * 34),
         )
         st.caption(window.note)
@@ -353,18 +405,6 @@ def _search_page(database: Path) -> None:
     if numeric_names:
         with st.expander(f"這個工作表可分析的數值變數（{len(numeric_names)} 個）"):
             st.write("、".join(numeric_names))
-    with st.expander("進階技術資訊"):
-        st.json(
-            {
-                "file_hash": first["sha256"],
-                "file_version": first["version_number"],
-                "imported_at": first.get("imported_at"),
-                "source_sync": sync.status,
-                "matched_blocks": sorted(
-                    {str(item["block_key"]) for item in selected_query}
-                ),
-            }
-        )
 
 
 def _relationship_page(database: Path) -> None:
@@ -413,7 +453,7 @@ def _relationship_page(database: Path) -> None:
     st.dataframe(
         frame[[name for name in ["source_file", "sheet_name", "source_row", *selected]
                if name in frame]],
-        width="stretch",
+        **_stretch_kwargs(st.dataframe),
         hide_index=True,
     )
     if len(chart) < 2:
@@ -494,7 +534,7 @@ def _recipe_comparison_page(database: Path) -> None:
             "maximum": "最大值",
         }
     )
-    st.dataframe(summary, width="stretch", hide_index=True)
+    st.dataframe(summary, **_stretch_kwargs(st.dataframe), hide_index=True)
 
     run_rows: list[dict[str, object]] = []
     runs_by_id = {int(item["id"]): item for item in package["runs"]}
@@ -523,7 +563,7 @@ def _recipe_comparison_page(database: Path) -> None:
             color="Recipe",
             horizontal=False,
         )
-        st.dataframe(run_frame, width="stretch", hide_index=True)
+        st.dataframe(run_frame, **_stretch_kwargs(st.dataframe), hide_index=True)
     else:
         st.info("選取資料中沒有可計算的 run 層級數值。")
 
@@ -556,7 +596,7 @@ def _recipe_comparison_page(database: Path) -> None:
             "排名依據", "步驟序號", "步驟名稱", "標準化參數", "原始欄位名稱", "單位",
             "Recipe 中位數", "最大原始差異", "能力下限", "能力上限", "能力範圍位移比例", "Recipe 覆蓋率",
         ]
-        st.dataframe(differences[visible_columns], width="stretch", hide_index=True)
+        st.dataframe(differences[visible_columns], **_stretch_kwargs(st.dataframe), hide_index=True)
 
     st.subheader("候選關係（探索性）")
     relations = pd.DataFrame(package["candidate_relations"])
@@ -577,7 +617,7 @@ def _recipe_comparison_page(database: Path) -> None:
                 "note": "說明",
             }
         )
-        st.dataframe(relations, width="stretch", hide_index=True)
+        st.dataframe(relations, **_stretch_kwargs(st.dataframe), hide_index=True)
 
     st.subheader("來源明細與匯出")
     source_rows = [
@@ -603,7 +643,7 @@ def _recipe_comparison_page(database: Path) -> None:
     else:
         st.dataframe(
             source_frame.drop(columns=["_input_path", "_sha256"]),
-            width="stretch",
+            **_stretch_kwargs(st.dataframe),
             hide_index=True,
             height=320,
         )
@@ -617,7 +657,7 @@ def _recipe_comparison_page(database: Path) -> None:
         )
         selected_source = source_frame.loc[selected_source_index]
         source_path = Path(str(selected_source["_input_path"] or "")) / str(selected_source["檔案"])
-        sync = source_sync_state(source_path, str(selected_source["_sha256"] or ""))
+        sync = _source_sync(source_path, str(selected_source["_sha256"] or ""))
         if sync.status == "synchronized":
             st.caption(sync.message)
         else:
@@ -653,6 +693,319 @@ def _recipe_comparison_page(database: Path) -> None:
     )
 
 
+def _database_identity(database: Path) -> str:
+    try:
+        created_ns = database.stat().st_ctime_ns
+    except OSError:
+        created_ns = 0
+    return f"{database.resolve()}|{created_ns}"
+
+
+def _selection_state(database: Path) -> set[int]:
+    """Return the selected latest-run IDs, resetting them when the database changes."""
+    database_key = _database_identity(database)
+    if st.session_state.get("selection_database") != database_key:
+        st.session_state["selection_database"] = database_key
+        st.session_state["selected_standardized_runs"] = []
+    return {
+        int(value)
+        for value in st.session_state.get("selected_standardized_runs", [])
+    }
+
+
+def _save_selection(database: Path, run_ids: set[int]) -> None:
+    st.session_state["selection_database"] = _database_identity(database)
+    st.session_state["selected_standardized_runs"] = sorted(run_ids)
+
+
+def _run_label(run: dict[str, object]) -> str:
+    return (
+        f"{run.get('recipe_code') or '無 Recipe'} ｜ "
+        f"{run.get('experiment_id') or '無 Experiment ID'} ｜ "
+        f"{run.get('tool_id') or '無機台'} / {run.get('chamber') or '無腔體'}"
+    )
+
+
+def _open_selected_source(detail: dict[str, object], tab: str, button_key: str) -> None:
+    location = detail_source_location(detail, tab)
+    run = cast(dict[str, object], detail["_run"])
+    source_path = Path(str(run.get("_source_path") or ""))
+    sync = _source_sync(source_path, str(run.get("_sha256") or ""))
+    if location is None:
+        st.info("這份實驗沒有記錄此分頁的來源連結。")
+        return
+    st.caption(
+        f"原始位置：{run.get('relative_path')} › {location['sheet']}!{location['cell']}"
+    )
+    with st.expander("複製原始 Excel 路徑"):
+        st.code(str(source_path), language=None)
+    if sync.status != "synchronized":
+        st.warning(f"{sync.message} 請重新匯入後再開啟，避免看到不同版本。")
+    if st.button(
+        f"在原始 Excel 開啟 {tab}",
+        key=button_key,
+        disabled=sync.status != "synchronized",
+    ):
+        try:
+            open_excel_at_cell(source_path, location["sheet"], location["cell"])
+            st.toast(f"已開啟 {location['sheet']}!{location['cell']}")
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            st.error(f"無法開啟 Excel：{exc}")
+
+
+def _standardized_search_page(database: Path) -> None:
+    """Render the standard-template search, main view and linked details."""
+    st.header("搜尋實驗")
+    st.caption("用 Recipe code、實驗編號、Lot、Wafer、站點或機台搜尋，再點入標準模板分頁。")
+    query = st.text_input(
+        "搜尋 Recipe code 或 main 資訊",
+        placeholder="例如 FAKE-RCP-A、SYN-RUN-01、LOT-SYN、TOOL-SYN-01",
+    )
+    result_count = standardized_run_count(database, query)
+    if not result_count:
+        st.info("找不到符合的標準格式實驗。請縮短關鍵字，或先到『匯入資料』重新匯入。")
+        return
+    page_size = 300
+    page_count = (result_count + page_size - 1) // page_size
+    page_number = 1
+    if page_count > 1:
+        page_number = int(
+            st.number_input(
+                "結果頁",
+                min_value=1,
+                max_value=page_count,
+                value=1,
+                step=1,
+                help=f"共有 {result_count} 筆；每頁顯示 {page_size} 筆。",
+            )
+        )
+    results = search_standardized_runs(
+        database,
+        query,
+        limit=page_size,
+        offset=(page_number - 1) * page_size,
+    )
+
+    selected_ids = _selection_state(database)
+    table_rows = [
+        {
+            "選取": int(item["_run_id"]) in selected_ids,
+            "Experiment ID": item.get("experiment_id") or "",
+            "RCP code": item.get("recipe_code") or "",
+            "node": item.get("node") or "",
+            "lot ID": item.get("lot_id") or "",
+            "wafer ID": item.get("wafer_id") or "",
+            "stage": item.get("stage") or "",
+            "layer": item.get("layer") or "",
+            "tool model": item.get("tool_model") or "",
+            "tool version": item.get("tool_version") or "",
+            "tool ID": item.get("tool_id") or "",
+            "chamber": item.get("chamber") or "",
+            "_run_id": int(item["_run_id"]),
+        }
+        for item in results
+    ]
+    page_note = f"；目前第 {page_number}/{page_count} 頁" if page_count > 1 else ""
+    st.success(f"找到 {result_count} 筆實驗{page_note}；已選 {len(selected_ids)} 筆準備匯出。")
+    edited = st.data_editor(
+        pd.DataFrame(table_rows),
+        **_stretch_kwargs(st.data_editor),
+        height=min(560, 84 + len(table_rows) * 35),
+        hide_index=True,
+        disabled=[
+            "Experiment ID", "RCP code", "node", "lot ID", "wafer ID", "stage",
+            "layer", "tool model", "tool version", "tool ID", "chamber",
+        ],
+        column_config={
+            "選取": st.column_config.CheckboxColumn("選取", help="勾選後加入 X/Y 匯出清單"),
+            "_run_id": None,
+        },
+        key="standardized_search_results",
+    )
+    action_columns = st.columns([1, 1, 3])
+    if action_columns[0].button("更新選取清單", type="primary"):
+        visible_ids = {int(row["_run_id"]) for row in table_rows}
+        checked_ids = {
+            int(row["_run_id"])
+            for _, row in edited.iterrows()
+            if bool(row["選取"])
+        }
+        _save_selection(database, (selected_ids - visible_ids) | checked_ids)
+        st.rerun()
+    if action_columns[1].button("清空全部選取", disabled=not selected_ids):
+        _save_selection(database, set())
+        st.rerun()
+
+    by_id = {int(item["_run_id"]): item for item in results}
+    run_id = st.selectbox(
+        "查看一筆實驗",
+        list(by_id),
+        format_func=lambda value: _run_label(by_id[int(value)]),
+    )
+    detail = standardized_run_detail(database, int(run_id))
+    counts = cast(dict[str, int], detail["counts"])
+    summary_columns = st.columns(4)
+    summary_columns[0].metric("Recipe steps", counts["recipe_steps"])
+    summary_columns[1].metric("可用 Recipe 數值", counts["numeric_x"])
+    summary_columns[2].metric("TEM 原始數值點", counts["numeric_y_points"])
+    summary_columns[3].metric("Log 原始點", counts["log_points"])
+
+    st.subheader("標準模板內容")
+    tab = st.radio(
+        "查看分頁",
+        list(DETAIL_TABS),
+        horizontal=True,
+        key=f"detail_tab_{run_id}",
+    )
+    grid = detail_grid(detail, tab)
+    if grid:
+        st.dataframe(
+            pd.DataFrame(grid),
+            **_stretch_kwargs(st.dataframe),
+            hide_index=True,
+            height=min(700, 86 + len(grid) * 35),
+        )
+    else:
+        st.info(f"此實驗在 {tab} 沒有可顯示的內容；原始空白不會被建立成假資料。")
+    _open_selected_source(detail, tab, f"open_source_{run_id}_{tab}")
+    st.caption("畫面顯示的是資料庫中的匯入版本；原始 Excel 改動後必須重新匯入才會更新。")
+
+
+def _xy_export_page(database: Path) -> None:
+    """Render the selected-run X/Y workflow and one-click ML package export."""
+    st.header("選取與匯出")
+    st.caption("選實驗、指定 Recipe 輸入為 X、TEM／量測結果為 Y，再下載一個分析資料包。")
+    selected_ids = _selection_state(database)
+    current_runs = selected_standardized_runs(database, sorted(selected_ids))
+    current_by_id = {int(item["_run_id"]): item for item in current_runs}
+    valid_ids = selected_ids & set(current_by_id)
+    if valid_ids != selected_ids:
+        _save_selection(database, valid_ids)
+    if not valid_ids:
+        st.info("尚未選取實驗。請先到『搜尋實驗』勾選要交給分析軟體的原始資料。")
+        return
+
+    selected_runs = [current_by_id[run_id] for run_id in sorted(valid_ids)]
+    st.subheader(f"1. 已選實驗（{len(selected_runs)} 筆）")
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "Experiment ID": item.get("experiment_id"),
+                    "RCP code": item.get("recipe_code"),
+                    "node": item.get("node"),
+                    "lot ID": item.get("lot_id"),
+                    "wafer ID": item.get("wafer_id"),
+                    "tool model": item.get("tool_model"),
+                    "tool version": item.get("tool_version"),
+                    "tool ID": item.get("tool_id"),
+                    "chamber": item.get("chamber"),
+                }
+                for item in selected_runs
+            ]
+        ),
+        **_stretch_kwargs(st.dataframe),
+        hide_index=True,
+        height=min(420, 84 + len(selected_runs) * 35),
+    )
+    if st.button("清空並重新選擇"):
+        _save_selection(database, set())
+        st.session_state["main_navigation"] = "搜尋實驗"
+        st.rerun()
+
+    catalog = xy_variable_catalog(database, sorted(valid_ids))
+    x_items = {str(item["key"]): item for item in catalog["x"]}
+    y_items = {str(item["key"]): item for item in catalog["y"]}
+    if not x_items or not y_items:
+        st.warning("所選實驗尚未同時具備數值 Recipe 參數與數值 TEM／量測結果。")
+        return
+
+    st.subheader("2. 指定 X 與 Y")
+    selectors = st.columns(2)
+    selected_x = selectors[0].multiselect(
+        "X：Recipe 輸入參數",
+        list(x_items),
+        format_func=lambda key: x_items[str(key)]["label"],
+        help="同一參數在不同 step 或不同單位會維持不同欄位。",
+    )
+    selected_y = selectors[1].multiselect(
+        "Y：TEM／量測結果",
+        list(y_items),
+        format_func=lambda key: y_items[str(key)]["label"],
+        help="TEM 多個點會保留在原始長表；機器學習寬表則先在每個 run 內聚合。",
+    )
+    method = st.selectbox(
+        "同一實驗有多個 Y 點時",
+        list(Y_AGGREGATIONS),
+        format_func=lambda value: Y_AGGREGATIONS[str(value)],
+        help="預設中位數較不容易被單一極端點拉動；原始點不會被刪除。",
+    )
+    if not selected_x or not selected_y:
+        st.info("請至少選一個 X 和一個 Y。系統不補值、不猜測修正，也不把 TEM 點誤當成獨立實驗。")
+        return
+
+    package_signature = (
+        str(database.resolve()),
+        tuple(sorted(valid_ids)),
+        tuple(str(value) for value in selected_x),
+        tuple(str(value) for value in selected_y),
+        str(method),
+    )
+    if st.button("建立預覽與下載", type="primary"):
+        with st.spinner("正在整理所選原始資料與 X/Y 寬表……"):
+            package = build_xy_export(
+                database,
+                sorted(valid_ids),
+                [str(value) for value in selected_x],
+                [str(value) for value in selected_y],
+                y_aggregation=str(method),
+            )
+            st.session_state["xy_export_signature"] = package_signature
+            st.session_state["xy_export_package"] = package
+            st.session_state["xy_export_zip"] = xy_export_zip(package)
+    if st.session_state.get("xy_export_signature") != package_signature:
+        st.info("選好後按『建立預覽與下載』；系統只會在這時整理大量原始點。")
+        return
+    package = cast(dict[str, Any], st.session_state["xy_export_package"])
+    for warning in package["warnings"]:
+        st.warning(str(warning))
+    st.subheader("3. 預覽並下載")
+    st.dataframe(
+        pd.DataFrame(package["wide"]),
+        **_stretch_kwargs(st.dataframe),
+        hide_index=True,
+        height=min(500, 84 + len(package["wide"]) * 35),
+    )
+    st.caption(
+        "META__ 是識別欄位；X__ 是 Recipe 輸入；Y__ 是每個獨立 run 的量測結果。"
+        "缺值保持空白。"
+    )
+    with st.expander("核對被選取的 X/Y 原始點"):
+        raw_rows = cast(list[dict[str, object]], package["raw_long"])
+        st.dataframe(
+            pd.DataFrame(raw_rows[:500]),
+            **_stretch_kwargs(st.dataframe),
+            hide_index=True,
+            height=min(520, 84 + min(len(raw_rows), 500) * 35),
+        )
+        if len(raw_rows) > 500:
+            st.caption(f"畫面先顯示前 500／{len(raw_rows)} 筆；下載檔仍包含全部原始點。")
+        st.caption("同一 Y 的所有 sample／site 會依所選方式在每個 run 內聚合；原始脈絡完整保留於下載長表。")
+    st.download_button(
+        "下載 X/Y 分析資料包 (.zip)",
+        st.session_state["xy_export_zip"],
+        file_name="selected_experiment_xy_package.zip",
+        mime="application/zip",
+        type="primary",
+    )
+    with st.expander("資料包內容"):
+        st.write(
+            "ml_xy_wide.csv：公司機器學習軟體使用的一 run 一列資料；"
+            "selected_raw_long.csv：所有被選 X/Y 的原始值與 Excel 位置；"
+            "variable_dictionary.csv：欄位、單位與聚合方式；README.txt：使用說明。"
+        )
+
+
 def _import_page(database: Path) -> None:
     st.header("匯入 Excel")
     st.write("選擇資料夾後按一次匯入即可。已匯入且內容未改變的檔案會自動跳過。")
@@ -663,6 +1016,7 @@ def _import_page(database: Path) -> None:
             return
         with st.spinner("正在檢查與匯入，其他使用者仍可查詢既有資料……"):
             result, report = import_directory(folder, database)
+        _save_selection(database, set())
         st.success("匯入完成")
         columns = st.columns(4)
         columns[0].metric("新增版本", report["new_versions"])
@@ -688,7 +1042,7 @@ def _import_page(database: Path) -> None:
                         for issue in type_warnings
                     ]
                 ),
-                width="stretch",
+                **_stretch_kwargs(st.dataframe),
                 hide_index=True,
             )
 
@@ -759,7 +1113,7 @@ def _review_page(database: Path) -> None:
         )
     editor = st.data_editor(
         pd.DataFrame(editor_rows),
-        width="stretch",
+        **_stretch_kwargs(st.data_editor),
         height=540,
         hide_index=True,
         disabled=["Excel 列", "儲存格", "原始欄位", "原始值"],
@@ -878,9 +1232,13 @@ def _system_page(database: Path) -> None:
         imports["摘要"] = imports["report_json"].map(
             lambda value: json.loads(value) if value else {}
         )
-        st.dataframe(imports.drop(columns=["report_json"]), width="stretch", hide_index=True)
+        st.dataframe(
+            imports.drop(columns=["report_json"]),
+            **_stretch_kwargs(st.dataframe),
+            hide_index=True,
+        )
     st.subheader("尚未處理的提醒")
-    st.dataframe(issues, width="stretch", hide_index=True)
+    st.dataframe(issues, **_stretch_kwargs(st.dataframe), hide_index=True)
     with st.expander("多人使用與技術設定"):
         st.markdown(
             "目前使用 SQLite WAL：多位使用者可同時查詢，匯入採單一寫入交易。"
@@ -890,13 +1248,15 @@ def _system_page(database: Path) -> None:
 
 
 def main() -> None:
-    st.set_page_config(page_title="研發實驗資料查詢", layout="wide")
-    st.title("研發實驗資料查詢")
-    st.caption("簡單搜尋、查看相關變數、回到原始 Excel。")
-    database = Path(st.sidebar.text_input("資料庫位置", "data/etch_data.db"))
+    st.set_page_config(page_title="Recipe 實驗資料查詢", layout="wide")
+    st.title("Recipe 實驗資料查詢")
+    st.caption("匯入標準 Excel、搜尋 main、點入明細分頁，再選 X/Y 交給分析軟體。")
+    with st.sidebar.expander("設定（通常不用改）"):
+        database = Path(st.text_input("資料庫位置", "data/etch_data.db"))
     page = st.sidebar.radio(
         "功能",
-        ["搜尋資料", "變數關係", "Recipe 比較", "匯入資料", "確認與修正", "系統資訊"],
+        ["搜尋實驗", "選取與匯出", "匯入資料"],
+        key="main_navigation",
     )
     if page == "匯入資料":
         _import_page(database)
@@ -904,17 +1264,15 @@ def main() -> None:
     if not database.exists():
         st.warning("目前還沒有資料庫。請先到『匯入資料』完成第一次匯入。")
         return
-    initialize_database(database)
-    if page == "搜尋資料":
-        _search_page(database)
-    elif page == "變數關係":
-        _relationship_page(database)
-    elif page == "Recipe 比較":
-        _recipe_comparison_page(database)
-    elif page == "確認與修正":
-        _review_page(database)
+    _prepare_database(str(database.resolve()))
+    if page == "搜尋實驗":
+        if _count(database, "standardized_runs"):
+            _standardized_search_page(database)
+        else:
+            st.info("這個資料庫尚無標準五分頁資料，先以舊格式搜尋顯示。")
+            _search_page(database)
     else:
-        _system_page(database)
+        _xy_export_page(database)
 
 
 if __name__ == "__main__":
