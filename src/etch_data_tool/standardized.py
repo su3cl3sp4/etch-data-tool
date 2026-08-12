@@ -10,9 +10,23 @@ from openpyxl.utils import get_column_letter
 
 from .extract import normalize_field_name
 from .config import load_yaml
+from .cross_file import normalize_recipe_code, split_recipe_codes
 
 
 REQUIRED_SHEETS = {"main", "tool model", "tool rcp", "data"}
+MAIN_IDENTITY_FIELDS = {
+    "experiment_id",
+    "lot_id",
+    "wafer_id",
+    "part_id",
+    "node",
+    "stage",
+    "layer",
+    "operation_no",
+    "tool_model",
+    "tool_id",
+    "chamber",
+}
 CONTEXT_LABELS = {
     "trm",
     "trm rcp",
@@ -145,19 +159,70 @@ def _header_index(headers: list[Any]) -> dict[str, int]:
     return result
 
 
+def _main_header_row(
+    sheet: dict[str, Any],
+    *,
+    workbook_name: str | None = None,
+) -> int | None:
+    """Find a conservative Main-index header within the first twenty rows."""
+    sheet_is_main = _key(sheet.get("name")) == "main"
+    workbook_is_main = _key(Path(workbook_name or "").stem) in {
+        "main",
+        "mainindex",
+        "recipeindex",
+        "experimentindex",
+    }
+    for row_number, headers in enumerate(sheet.get("matrix", [])[:20], 1):
+        indexes = _header_index(headers)
+        if "recipe_code" not in indexes:
+            continue
+        # A generic experiment table often contains only Experiment ID and
+        # Recipe Name.  Treating that as the Main directory would duplicate
+        # ordinary rows as directory entries.  A sheet/file explicitly named
+        # Main may use that compact shape; all other names need both a record
+        # identity and an additional process/tool context column.
+        identity_fields = MAIN_IDENTITY_FIELDS.intersection(indexes)
+        context_fields = identity_fields - {"experiment_id"}
+        if sheet_is_main or workbook_is_main:
+            return row_number
+        if "experiment_id" in indexes and context_fields:
+            return row_number
+    return None
+
+
+def find_main_index_sheet(
+    sheets: list[dict[str, Any]],
+    *,
+    workbook_name: str | None = None,
+) -> tuple[dict[str, Any], int] | None:
+    """Return a Main-like sheet even when detail data lives in other workbooks."""
+    candidates: list[tuple[int, int, dict[str, Any]]] = []
+    for sheet in sheets:
+        header_row = _main_header_row(sheet, workbook_name=workbook_name)
+        if header_row is None:
+            continue
+        name_priority = 0 if _key(sheet.get("name")) == "main" else 1
+        candidates.append((name_priority, header_row, sheet))
+    if not candidates:
+        return None
+    _priority, header_row, sheet = min(candidates, key=lambda item: (item[0], item[1]))
+    return sheet, header_row
+
+
 def _main_runs(
     file_name: str,
     relative_path: str,
     sheet: dict[str, Any],
+    header_row: int = 1,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     matrix = sheet["matrix"]
-    if not matrix:
+    if not matrix or header_row < 1 or header_row > len(matrix):
         return [], []
-    headers = matrix[0]
+    headers = matrix[header_row - 1]
     indexes = _header_index(headers)
     runs: list[dict[str, Any]] = []
     issues: list[dict[str, Any]] = []
-    for row_number, row in enumerate(matrix[1:], 2):
+    for row_number, row in enumerate(matrix[header_row:], header_row + 1):
         if not any(value not in (None, "") for value in row):
             continue
         values = {
@@ -165,25 +230,35 @@ def _main_runs(
             for name, column in indexes.items()
         }
         external = values.get("experiment_id")
-        run_key = f"{relative_path}|{external or 'generated'}|main|row:{row_number}"
         metadata = {
             str(header): _serialize(_cell(matrix, row_number, column))
             for column, header in enumerate(headers, 1)
             if header not in (None, "")
         }
-        runs.append(
-            {
-                "file_name": file_name,
-                "relative_path": relative_path,
-                "run_key": run_key,
-                "external_run_id": external,
-                "source_sheet": sheet["name"],
-                "source_row": row_number,
-                "source_cell": f"A{row_number}",
-                **values,
-                "metadata": metadata,
-            }
+        explicit_recipe_codes = split_recipe_codes(values.get("recipe_code"))
+        recipe_codes: list[str | None] = (
+            list(explicit_recipe_codes) if explicit_recipe_codes else [None]
         )
+        for code_index, recipe_code in enumerate(recipe_codes, 1):
+            item_values = dict(values)
+            item_values["recipe_code"] = recipe_code
+            run_key = (
+                f"{relative_path}|{external or 'generated'}|main|row:{row_number}"
+                f"|recipe:{code_index}:{normalize_recipe_code(recipe_code)}"
+            )
+            runs.append(
+                {
+                    "file_name": file_name,
+                    "relative_path": relative_path,
+                    "run_key": run_key,
+                    "external_run_id": external,
+                    "source_sheet": sheet["name"],
+                    "source_row": row_number,
+                    "source_cell": f"A{row_number}",
+                    **item_values,
+                    "metadata": metadata,
+                }
+            )
     if runs and "experiment_id" not in indexes:
         issues.append(
             {
@@ -194,13 +269,17 @@ def _main_runs(
                 "severity": "warning",
             }
         )
-    external_ids = [
-        str(item["external_run_id"])
-        for item in runs
-        if item.get("external_run_id") not in (None, "")
-    ]
+    external_ids = list(
+        {
+            (str(item["external_run_id"]), int(item["source_row"]))
+            for item in runs
+            if item.get("external_run_id") not in (None, "")
+        }
+    )
     duplicate_ids = sorted(
-        identifier for identifier, count in Counter(external_ids).items() if count > 1
+        identifier
+        for identifier, count in Counter(identifier for identifier, _row in external_ids).items()
+        if count > 1
     )
     if duplicate_ids:
         issues.append(
@@ -539,7 +618,7 @@ def parse_standardized_workbook(
     sheets: list[dict[str, Any]],
     config_dir: Path | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Parse the standard five-sheet workbook into traceable domain-specific long tables."""
+    """Parse an integrated template or a stand-alone Main index into traceable runs."""
     output: dict[str, list[dict[str, Any]]] = {
         "standardized_runs": [],
         "standardized_links": [],
@@ -552,7 +631,9 @@ def parse_standardized_workbook(
         "issues": [],
     }
     mapped = _sheet_map(sheets)
-    if not is_standardized_workbook(sheets):
+    integrated_workbook = is_standardized_workbook(sheets)
+    main_candidate = find_main_index_sheet(sheets, workbook_name=file_name)
+    if main_candidate is None:
         if REQUIRED_SHEETS <= set(mapped):
             output["issues"].append(
                 {
@@ -563,20 +644,52 @@ def parse_standardized_workbook(
                 }
             )
         return output
-    runs, issues = _main_runs(file_name, relative_path, mapped["main"])
+    main_sheet, main_header_row = main_candidate
+    if not integrated_workbook and REQUIRED_SHEETS <= set(mapped):
+        output["issues"].append(
+            {
+                "type": "standardized_signature_mismatch",
+                "file": file_name,
+                "message": (
+                    "偵測到 Main 索引，但同檔詳細分頁不符合標準模板；"
+                    "Main 仍會匯入，其他內容保留為一般原始資料。"
+                ),
+                "severity": "warning",
+            }
+        )
+    runs, issues = _main_runs(
+        file_name,
+        relative_path,
+        main_sheet,
+        header_row=main_header_row,
+    )
     output["issues"].extend(issues)
     if not runs:
         output["issues"].append(
             {
                 "type": "standardized_missing_main_record",
                 "file": file_name,
-                "sheet": mapped["main"]["name"],
+                "sheet": main_sheet["name"],
                 "message": "偵測到標準格式，但 main 沒有可匯入的資料列。",
                 "severity": "warning",
             }
         )
         return output
     output["standardized_runs"].extend(runs)
+    if not integrated_workbook:
+        output["issues"].append(
+            {
+                "type": "main_index_without_embedded_details",
+                "file": file_name,
+                "sheet": main_sheet["name"],
+                "message": (
+                    f"已將 {len(runs)} 筆 Recipe code 建立為 Main 目錄；"
+                    "系統會在整批匯入完成後尋找同 code 的單頁 Excel。"
+                ),
+                "severity": "info",
+            }
+        )
+        return output
     output["tool_model_capabilities"].extend(
         _tool_capabilities(file_name, relative_path, mapped["tool model"], config_dir)
     )
@@ -585,8 +698,8 @@ def parse_standardized_workbook(
             {
                 "type": "standardized_ambiguous_detail_assignment",
                 "file": file_name,
-                "sheet": mapped["main"]["name"],
-                "message": "main 有多筆 run，但明細分頁沒有逐筆識別碼；明細只連到第一筆，請補 Run ID。",
+                "sheet": main_sheet["name"],
+                "message": "main 有多筆 run，但同檔明細分頁沒有逐筆識別碼；明細暫不自動連結，請補 Run ID。",
                 "severity": "warning",
             }
         )

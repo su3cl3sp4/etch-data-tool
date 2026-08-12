@@ -92,7 +92,6 @@ def _search_expression() -> str:
         "sr.layer",
         "sr.operation_no",
         "sr.tv",
-        "sr.recipe_code",
         "sr.recipe_purpose",
         "sr.tool_brand",
         "sr.tool_model",
@@ -111,8 +110,11 @@ def _search_where(text: str) -> tuple[list[str], list[Any]]:
     values: list[Any] = []
     expression = _search_expression()
     for token in tokens:
-        clauses.append(f"{expression} LIKE LOWER(?) ESCAPE '\\'")
-        values.append(_like_value(token))
+        recipe_pattern = rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])"
+        clauses.append(
+            f"({expression} LIKE LOWER(?) ESCAPE '\\' OR sr.recipe_code REGEXP ?)"
+        )
+        values.extend([_like_value(token), recipe_pattern])
     return clauses, values
 
 
@@ -162,18 +164,176 @@ def standardized_run_count(database: Path, text: str = "") -> int:
         return int(connection.execute(sql, values).fetchone()[0])
 
 
+def _source_search_where(text: str) -> tuple[list[str], list[Any]]:
+    """Build a sheet-level search that never depends on successful field extraction."""
+    clauses = [LATEST_VERSION]
+    values: list[Any] = []
+    source_text = (
+        "LOWER(COALESCE(sf.file_name,'') || ' ' || COALESCE(sf.relative_path,'') || ' ' || "
+        "COALESCE(sh.sheet_name,''))"
+    )
+    for token in (value for value in re.split(r"\s+", text.strip()) if value):
+        field_text = (
+            "COALESCE(ef2.raw_field_name,'') || ' ' || COALESCE(ef2.raw_value,'') || ' ' || "
+            "COALESCE(ef2.normalized_field_name,'') || ' ' || "
+            "COALESCE(ef2.normalized_value,'')"
+        )
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/\-]*", token):
+            pattern = rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])"
+            clauses.append(
+                f"({source_text} REGEXP ? OR EXISTS ("
+                "SELECT 1 FROM detected_blocks db2 "
+                "JOIN extracted_fields ef2 ON ef2.block_id=db2.id "
+                f"WHERE db2.sheet_id=sh.id AND ({field_text}) REGEXP ?))"
+            )
+        else:
+            pattern = _like_value(token)
+            clauses.append(
+                f"({source_text} LIKE LOWER(?) ESCAPE '\\' OR EXISTS ("
+                "SELECT 1 FROM detected_blocks db2 "
+                "JOIN extracted_fields ef2 ON ef2.block_id=db2.id "
+                f"WHERE db2.sheet_id=sh.id AND LOWER({field_text}) "
+                "LIKE LOWER(?) ESCAPE '\\'))"
+            )
+        values.extend([pattern, pattern])
+    return clauses, values
+
+
+def source_sheet_count(database: Path, text: str = "") -> int:
+    """Count latest worksheets matching a filename, sheet name, field or raw value."""
+    clauses, values = _source_search_where(text)
+    sql = f"""
+    SELECT COUNT(*)
+    FROM sheets sh
+    JOIN workbook_versions wv ON wv.id=sh.workbook_version_id
+    JOIN source_files sf ON sf.id=wv.source_file_id
+    WHERE {' AND '.join(clauses)}
+    """
+    with connect_database(database, readonly=True) as connection:
+        return int(connection.execute(sql, values).fetchone()[0])
+
+
+def search_source_sheets(
+    database: Path,
+    text: str = "",
+    limit: int = 100,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    """Search every imported worksheet, including unlinked and unrecognized layouts."""
+    limit = max(1, min(int(limit), 1000))
+    offset = max(0, int(offset))
+    clauses, values = _source_search_where(text)
+    sql = f"""
+    SELECT sh.id AS _sheet_id,sf.file_name,sf.relative_path,sh.sheet_name,
+           wv.version_number,wv.sha256 AS _sha256,ir.input_path,
+           COALESCE((
+             SELECT ef.cell_coordinate
+             FROM detected_blocks db
+             JOIN extracted_fields ef ON ef.block_id=db.id
+             WHERE db.sheet_id=sh.id
+             ORDER BY ef.id LIMIT 1
+           ),'A1') AS first_cell,
+           (SELECT COUNT(*) FROM detected_blocks db WHERE db.sheet_id=sh.id) AS block_count,
+           (SELECT COUNT(*) FROM detected_blocks db JOIN extracted_fields ef ON ef.block_id=db.id
+            WHERE db.sheet_id=sh.id) AS field_count
+    FROM sheets sh
+    JOIN workbook_versions wv ON wv.id=sh.workbook_version_id
+    JOIN source_files sf ON sf.id=wv.source_file_id
+    LEFT JOIN import_runs ir ON ir.id=wv.import_run_id
+    WHERE {' AND '.join(clauses)}
+    ORDER BY sf.relative_path,sh.sheet_name
+    LIMIT ? OFFSET ?
+    """
+    values.extend([limit, offset])
+    with connect_database(database, readonly=True) as connection:
+        records = _rows(connection, sql, values)
+    for record in records:
+        root = Path(str(record.pop("input_path", "") or ""))
+        record["_source_path"] = str(root / str(record.get("relative_path") or ""))
+    return records
+
+
 def _links_by_type(links: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {str(item.get("link_type")): item for item in links}
+
+
+def _group_related_sources(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Present several block-level artifacts from one worksheet as one human page."""
+    grouped: dict[tuple[str, str, int], dict[str, Any]] = {}
+    for row in rows:
+        key = (
+            str(row.get("relative_path") or ""),
+            str(row.get("source_sheet") or ""),
+            int(row.get("version_number") or 0),
+        )
+        target = grouped.get(key)
+        if target is None:
+            target = dict(row)
+            target["artifact_ids"] = [int(row["artifact_id"])]
+            target["artifact_types"] = [str(row.get("artifact_type") or "unknown")]
+            target["relation_types"] = [str(row.get("relation_type") or "supporting")]
+            grouped[key] = target
+            continue
+        target["artifact_ids"].append(int(row["artifact_id"]))
+        target["artifact_types"].append(str(row.get("artifact_type") or "unknown"))
+        target["relation_types"].append(str(row.get("relation_type") or "supporting"))
+        if row.get("review_status") not in {"confirmed", "approved"}:
+            target["review_status"] = row.get("review_status")
+        target["start_row"] = min(
+            int(target.get("start_row") or row.get("start_row") or 1),
+            int(row.get("start_row") or target.get("start_row") or 1),
+        )
+        target["end_row"] = max(
+            int(target.get("end_row") or row.get("end_row") or 1),
+            int(row.get("end_row") or target.get("end_row") or 1),
+        )
+        target["start_column"] = min(
+            int(target.get("start_column") or row.get("start_column") or 1),
+            int(row.get("start_column") or target.get("start_column") or 1),
+        )
+        target["end_column"] = max(
+            int(target.get("end_column") or row.get("end_column") or 1),
+            int(row.get("end_column") or target.get("end_column") or 1),
+        )
+    for target in grouped.values():
+        artifact_types = sorted(set(target["artifact_types"]))
+        relation_types = sorted(set(target["relation_types"]))
+        target["artifact_type"] = artifact_types[0] if len(artifact_types) == 1 else "mixed"
+        target["relation_type"] = relation_types[0] if len(relation_types) == 1 else "mixed"
+    return list(grouped.values())
 
 
 def main_template_row(detail: dict[str, Any]) -> dict[str, Any]:
     """Build one row in the same visible order as the standard ``main`` template."""
     run = detail["_run"]
     links = _links_by_type(detail.get("links", []))
+    confirmed_related = [
+        item
+        for item in detail.get("related_sources", [])
+        if item.get("review_status") in {"confirmed", "approved"}
+    ]
+    related_types = {
+        str(relation)
+        for item in confirmed_related
+        for relation in (
+            item.get("relation_types")
+            or [item.get("relation_type") or item.get("artifact_type")]
+        )
+    }
     link_values = {
-        "tool_recipe_link": "查看" if "tool_recipe" in links else "",
+        "tool_recipe_link": (
+            "查看"
+            if "tool_recipe" in links
+            or related_types.intersection({"recipe_definition", "recipe"})
+            else ""
+        ),
         "log_link": "查看" if "log" in links else "",
-        "data_link": "查看" if "data" in links else "",
+        "data_link": (
+            "查看"
+            if "data" in links
+            or related_types.intersection({"data_result", "data"})
+            else ""
+        ),
     }
     return {
         label: link_values.get(
@@ -240,6 +400,31 @@ def standardized_run_detail(database: Path, run_id: int) -> dict[str, Any]:
             "ORDER BY normalized_signal_name,time_index,id",
             [int(run_id)],
         )
+        related_sources = _rows(
+            connection,
+            "SELECT ra.id AS artifact_id,ra.artifact_type,ra.raw_recipe_code,"
+            "ra.recipe_code_key,ra.code_source,ra.source_sheet,ra.source_cell,"
+            "ra.confidence AS artifact_confidence,ra.review_status AS artifact_status,"
+            "ral.relation_type,ral.match_method,ral.confidence AS match_confidence,"
+            "ral.review_status,ral.match_reason,sf.file_name,sf.relative_path,"
+            "wv.version_number,wv.sha256 AS _sha256,ir.input_path,db.block_key,"
+            "db.start_row,db.end_row,db.start_column,db.end_column "
+            "FROM run_artifact_links ral "
+            "JOIN recipe_artifacts ra ON ra.id=ral.artifact_id "
+            "JOIN workbook_versions wv ON wv.id=ra.workbook_version_id "
+            "JOIN source_files sf ON sf.id=wv.source_file_id "
+            "LEFT JOIN import_runs ir ON ir.id=wv.import_run_id "
+            "LEFT JOIN detected_blocks db ON db.id=ra.block_id "
+            "WHERE ral.run_id=? "
+            "ORDER BY CASE ral.review_status WHEN 'confirmed' THEN 0 WHEN 'approved' THEN 0 "
+            "ELSE 1 END,sf.relative_path,ra.source_sheet,"
+            "COALESCE(db.start_row,999999),COALESCE(db.start_column,999999),ra.id",
+            [int(run_id)],
+        )
+    related_sources = _group_related_sources(related_sources)
+    for source in related_sources:
+        root = Path(str(source.pop("input_path", "") or ""))
+        source["_source_path"] = str(root / str(source.get("relative_path") or ""))
     public_main_fields = (
         "node", "experiment_id", "lot_id", "wafer_id", "part_id", "stage", "layer",
         "operation_no", "tv", "recipe_code", "recipe_purpose", "por_start", "por_end",
@@ -266,6 +451,7 @@ def standardized_run_detail(database: Path, run_id: int) -> dict[str, Any]:
             "numeric_x": sum(item.get("numeric_value") is not None for item in parameters),
             "numeric_y_points": sum(item.get("numeric_value") is not None for item in measurements),
             "log_points": len(logs),
+            "related_sources": len(related_sources),
         },
         "_run": run,
         "tool_model": capabilities,
@@ -273,26 +459,57 @@ def standardized_run_detail(database: Path, run_id: int) -> dict[str, Any]:
         "recipe_parameters": parameters,
         "measurements": measurements,
         "logs": logs,
+        "related_sources": related_sources,
     }
     detail["main_row"] = main_template_row(detail)
     return detail
 
 
-def detail_source_location(detail: dict[str, Any], tab: str) -> dict[str, str] | None:
+def detail_source_location(detail: dict[str, Any], tab: str) -> dict[str, Any] | None:
     """Resolve a UI tab to its original workbook sheet and cell."""
+    if tab.startswith("related:"):
+        try:
+            artifact_id = int(tab.split(":", 1)[1])
+        except ValueError as exc:
+            raise ValueError(f"不支援的相關資料：{tab}") from exc
+        source = next(
+            (
+                item
+                for item in detail.get("related_sources", [])
+                if int(item.get("artifact_id", -1)) == artifact_id
+            ),
+            None,
+        )
+        if source is None:
+            return None
+        return {
+            "sheet": str(source.get("source_sheet") or "Sheet1"),
+            "cell": str(source.get("source_cell") or "A1"),
+            "source_path": str(source.get("_source_path") or ""),
+            "sha256": str(source.get("_sha256") or ""),
+            "relative_path": str(source.get("relative_path") or ""),
+            "version_number": int(source.get("version_number") or 1),
+        }
     if tab not in DETAIL_TABS:
         raise ValueError(f"不支援的分頁：{tab}")
     run = detail["_run"]
+    common = {
+        "source_path": str(run.get("_source_path") or ""),
+        "sha256": str(run.get("_sha256") or ""),
+        "relative_path": str(run.get("relative_path") or ""),
+    }
     if tab == "main":
         return {
             "sheet": str(run.get("source_sheet") or "main"),
             "cell": str(run.get("source_cell") or "A1"),
+            **common,
         }
     if tab == "tool model":
         rows = detail.get("tool_model") or []
         return {
             "sheet": str(rows[0].get("source_sheet") if rows else "tool model"),
             "cell": str(rows[0].get("source_cell") if rows else "A1"),
+            **common,
         }
     link_type = {"tool RCP": "tool_recipe", "log": "log", "data": "data"}[tab]
     link = _links_by_type(detail.get("links", [])).get(link_type)
@@ -301,7 +518,41 @@ def detail_source_location(detail: dict[str, Any], tab: str) -> dict[str, str] |
     return {
         "sheet": str(link.get("target_sheet") or tab),
         "cell": str(link.get("target_cell") or "A1"),
+        **common,
     }
+
+
+def detail_sections(detail: dict[str, Any]) -> list[dict[str, Any]]:
+    """List only sections that have content, followed by cross-file related sources."""
+    sections: list[dict[str, Any]] = [{"key": "main", "label": "Main 目錄"}]
+    if detail.get("tool_model"):
+        sections.append({"key": "tool model", "label": "機台規格"})
+    if detail.get("recipe_steps") or detail.get("recipe_parameters"):
+        sections.append({"key": "tool RCP", "label": "Recipe"})
+    if detail.get("logs"):
+        sections.append({"key": "log", "label": "Log"})
+    if detail.get("measurements"):
+        sections.append({"key": "data", "label": "Data / TEM"})
+    for source in detail.get("related_sources", []):
+        relation = str(source.get("relation_type") or source.get("artifact_type") or "related")
+        role_label = {
+            "recipe_definition": "Recipe",
+            "data_result": "Data / TEM",
+            "supporting": "相關資料",
+            "recipe": "Recipe",
+            "data": "Data / TEM",
+            "mixed": "Recipe / Data",
+        }.get(relation, relation)
+        status = str(source.get("review_status") or "review")
+        status_label = "已連結" if status in {"confirmed", "approved"} else "待確認"
+        sections.append(
+            {
+                "key": f"related:{source['artifact_id']}",
+                "label": f"{role_label}｜{source.get('file_name')}｜{status_label}",
+                "status": status,
+            }
+        )
+    return sections
 
 
 def _safe_context(value: Any) -> dict[str, Any]:
@@ -424,36 +675,142 @@ def _encode_key(role: str, *parts: Any) -> str:
     return json.dumps([role, *parts], ensure_ascii=False, separators=(",", ":"))
 
 
+def _numeric_value(value: Any) -> float | None:
+    """Parse a stored numeric cell without altering its original text."""
+    if value in (None, "") or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(str(value).strip().replace(",", ""))
+    except ValueError:
+        return None
+
+
 def xy_variable_catalog(database: Path, run_ids: list[int]) -> dict[str, Any]:
-    """List numeric Recipe inputs (X) and TEM outputs (Y) for selected latest runs."""
+    """List numeric X/Y from integrated sheets and confirmed cross-file artifacts."""
     unique_ids = list(dict.fromkeys(int(value) for value in run_ids))
     if not unique_ids:
         return {"x": [], "y": [], "warnings": []}
     placeholders = ",".join("?" for _ in unique_ids)
     x_sql = f"""
-    SELECT srp.step_index, srp.step_name, srp.normalized_parameter_name, srp.unit,
-           GROUP_CONCAT(DISTINCT srp.raw_parameter_name) AS raw_names,
-           COUNT(DISTINCT srp.run_id) AS run_count, COUNT(srp.numeric_value) AS numeric_points
+    SELECT srp.run_id,srp.step_index,srp.step_name,srp.normalized_parameter_name,srp.unit,
+           srp.raw_parameter_name,srp.numeric_value
     FROM standardized_recipe_parameters srp
-    JOIN standardized_runs sr ON sr.id=srp.run_id
     WHERE srp.run_id IN ({placeholders}) AND srp.numeric_value IS NOT NULL
-    GROUP BY srp.step_index,srp.step_name,srp.normalized_parameter_name,srp.unit
-    ORDER BY srp.step_index,srp.step_name,srp.normalized_parameter_name,srp.unit
     """
     y_sql = f"""
-    SELECT sm.normalized_metric_name, sm.unit,
-           GROUP_CONCAT(DISTINCT sm.raw_metric_name) AS raw_names,
-           COUNT(DISTINCT sm.run_id) AS run_count, COUNT(sm.numeric_value) AS numeric_points
+    SELECT sm.run_id,sm.normalized_metric_name,sm.unit,sm.raw_metric_name,sm.numeric_value
     FROM standardized_measurements sm
-    JOIN standardized_runs sr ON sr.id=sm.run_id
     WHERE sm.run_id IN ({placeholders}) AND sm.numeric_value IS NOT NULL
-    GROUP BY sm.normalized_metric_name,sm.unit
-    ORDER BY sm.normalized_metric_name,sm.unit
+    """
+    artifact_sql = f"""
+    SELECT ral.run_id,ra.artifact_type,dn.source_row,dn.label AS node_label,
+           ef.raw_field_name,ef.normalized_field_name,ef.normalized_value,
+           COALESCE(ef.normalized_unit,ef.raw_unit) AS unit
+    FROM run_artifact_links ral
+    JOIN recipe_artifacts ra ON ra.id=ral.artifact_id
+    JOIN extracted_fields ef ON ef.block_id=ra.block_id
+    LEFT JOIN data_nodes dn ON dn.id=ef.node_id
+    WHERE ral.run_id IN ({placeholders})
+      AND ral.review_status IN ('confirmed','approved')
+      AND ef.field_role='measure' AND ef.data_type IN ('number','number_text')
     """
     with connect_database(database, readonly=True) as connection:
-        x_rows = _rows(connection, x_sql, unique_ids)
-        y_rows = _rows(connection, y_sql, unique_ids)
+        standard_x = _rows(connection, x_sql, unique_ids)
+        standard_y = _rows(connection, y_sql, unique_ids)
+        artifact_rows = _rows(connection, artifact_sql, unique_ids)
+
+    x_groups: dict[tuple[Any, ...], dict[str, Any]] = {}
+    y_groups: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+    def add_x(
+        run_id: int,
+        step_index: Any,
+        step_name: Any,
+        normalized_name: Any,
+        unit: Any,
+        raw_name: Any,
+    ) -> None:
+        identity = (step_index, step_name, normalized_name, unit)
+        group = x_groups.setdefault(
+            identity,
+            {
+                "step_index": step_index,
+                "step_name": step_name,
+                "normalized_parameter_name": normalized_name,
+                "unit": unit,
+                "_run_ids": set(),
+                "_raw_names": set(),
+                "numeric_points": 0,
+            },
+        )
+        group["_run_ids"].add(int(run_id))
+        group["_raw_names"].add(str(raw_name or normalized_name or "參數"))
+        group["numeric_points"] += 1
+
+    def add_y(run_id: int, normalized_name: Any, unit: Any, raw_name: Any) -> None:
+        identity = (normalized_name, unit)
+        group = y_groups.setdefault(
+            identity,
+            {
+                "normalized_metric_name": normalized_name,
+                "unit": unit,
+                "_run_ids": set(),
+                "_raw_names": set(),
+                "numeric_points": 0,
+            },
+        )
+        group["_run_ids"].add(int(run_id))
+        group["_raw_names"].add(str(raw_name or normalized_name or "量測"))
+        group["numeric_points"] += 1
+
+    for row in standard_x:
+        add_x(
+            int(row["run_id"]), row.get("step_index"), row.get("step_name"),
+            row.get("normalized_parameter_name"), row.get("unit"),
+            row.get("raw_parameter_name"),
+        )
+    for row in standard_y:
+        add_y(
+            int(row["run_id"]), row.get("normalized_metric_name"), row.get("unit"),
+            row.get("raw_metric_name"),
+        )
+    for row in artifact_rows:
+        if _numeric_value(row.get("normalized_value")) is None:
+            continue
+        artifact_type = str(row.get("artifact_type") or "")
+        if artifact_type in {"recipe", "mixed"}:
+            add_x(
+                int(row["run_id"]), row.get("source_row"), row.get("node_label"),
+                row.get("normalized_field_name"), row.get("unit"), row.get("raw_field_name"),
+            )
+        if artifact_type in {"data", "mixed"}:
+            add_y(
+                int(row["run_id"]), row.get("normalized_field_name"), row.get("unit"),
+                row.get("raw_field_name"),
+            )
+
+    x_rows = sorted(
+        x_groups.values(),
+        key=lambda row: (
+            row.get("step_index") is None,
+            row.get("step_index") or 0,
+            str(row.get("step_name") or ""),
+            str(row.get("normalized_parameter_name") or ""),
+            str(row.get("unit") or ""),
+        ),
+    )
+    y_rows = sorted(
+        y_groups.values(),
+        key=lambda row: (
+            str(row.get("normalized_metric_name") or ""),
+            str(row.get("unit") or ""),
+        ),
+    )
     for row in x_rows:
+        row["run_count"] = len(row.pop("_run_ids"))
+        row["raw_names"] = ", ".join(sorted(row.pop("_raw_names")))
         row["normalized_name"] = row.get("normalized_parameter_name")
         row["numeric_value_count"] = row.get("numeric_points", 0)
         row["key"] = _encode_key(
@@ -466,6 +823,8 @@ def xy_variable_catalog(database: Path, run_ids: list[int]) -> dict[str, Any]:
         row["label"] = f"{step}｜{raw_name}{unit}｜{row['run_count']}/{len(unique_ids)} runs"
         row["role"] = "X"
     for row in y_rows:
+        row["run_count"] = len(row.pop("_run_ids"))
+        row["raw_names"] = ", ".join(sorted(row.pop("_raw_names")))
         row["normalized_name"] = row.get("normalized_metric_name")
         row["numeric_value_count"] = row.get("numeric_points", 0)
         row["key"] = _encode_key("Y", row.get("normalized_metric_name"), row.get("unit"))
@@ -617,9 +976,92 @@ def build_xy_export(
     WHERE sm.run_id IN ({placeholders})
     ORDER BY sm.run_id,sm.sample_column,sm.replicate_index,sm.id
     """
+    artifact_sql = f"""
+    SELECT ral.run_id,ra.id AS artifact_id,ra.artifact_type,dn.id AS node_id,
+           dn.source_row,dn.label AS node_label,ef.raw_field_name,
+           ef.normalized_field_name,ef.raw_value,ef.normalized_value,
+           COALESCE(ef.normalized_unit,ef.raw_unit) AS unit,ef.data_type,
+           ef.field_role,ef.cell_coordinate AS source_cell,ra.source_sheet,
+           sf.relative_path
+    FROM run_artifact_links ral
+    JOIN recipe_artifacts ra ON ra.id=ral.artifact_id
+    JOIN workbook_versions wv ON wv.id=ra.workbook_version_id
+    JOIN source_files sf ON sf.id=wv.source_file_id
+    JOIN extracted_fields ef ON ef.block_id=ra.block_id
+    LEFT JOIN data_nodes dn ON dn.id=ef.node_id
+    WHERE ral.run_id IN ({placeholders})
+      AND ral.review_status IN ('confirmed','approved')
+    ORDER BY ral.run_id,ra.id,dn.source_row,ef.id
+    """
     with connect_database(database, readonly=True) as connection:
         x_rows = _rows(connection, x_sql, run_id_list)
         y_rows = _rows(connection, y_sql, run_id_list)
+        artifact_rows = _rows(connection, artifact_sql, run_id_list)
+
+    artifact_contexts: defaultdict[tuple[int, int, int], dict[str, Any]] = defaultdict(dict)
+    for row in artifact_rows:
+        if row.get("field_role") == "measure":
+            continue
+        context_key = (
+            int(row["run_id"]),
+            int(row["artifact_id"]),
+            int(row.get("node_id") or 0),
+        )
+        artifact_contexts[context_key][str(row.get("raw_field_name") or "欄位")] = row.get(
+            "raw_value"
+        )
+    for row in artifact_rows:
+        if row.get("field_role") != "measure":
+            continue
+        numeric = _numeric_value(row.get("normalized_value"))
+        if numeric is None:
+            continue
+        common = {
+            "run_id": row.get("run_id"),
+            "raw_value": row.get("raw_value"),
+            "numeric_value": numeric,
+            "unit": row.get("unit"),
+            "source_sheet": row.get("source_sheet"),
+            "source_cell": row.get("source_cell"),
+            "relative_path": row.get("relative_path"),
+        }
+        artifact_type = str(row.get("artifact_type") or "")
+        if artifact_type in {"recipe", "mixed"}:
+            x_rows.append(
+                {
+                    **common,
+                    "step_index": row.get("source_row"),
+                    "step_name": row.get("node_label"),
+                    "raw_parameter_name": row.get("raw_field_name"),
+                    "normalized_parameter_name": row.get("normalized_field_name"),
+                }
+            )
+        if artifact_type in {"data", "mixed"}:
+            context_key = (
+                int(row["run_id"]),
+                int(row["artifact_id"]),
+                int(row.get("node_id") or 0),
+            )
+            context = artifact_contexts.get(context_key, {})
+            sample_id = next(
+                (
+                    value
+                    for label, value in context.items()
+                    if re.search(r"sample|specimen|試片", label, re.IGNORECASE)
+                ),
+                None,
+            )
+            y_rows.append(
+                {
+                    **common,
+                    "sample_id": sample_id,
+                    "sample_column": row.get("source_row"),
+                    "context_json": json.dumps(context, ensure_ascii=False, default=str),
+                    "raw_metric_name": row.get("raw_field_name"),
+                    "normalized_metric_name": row.get("normalized_field_name"),
+                    "replicate_index": row.get("source_row"),
+                }
+            )
 
     selected_x_by_identity = {
         (

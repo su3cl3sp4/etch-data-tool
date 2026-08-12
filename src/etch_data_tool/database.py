@@ -5,9 +5,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 import json
+import os
 import re
 import sqlite3
 import time
+
+from .cross_file import normalize_recipe_code, refresh_cross_file_directory
 
 CELL_ROW = re.compile(r"[A-Z]+(\d+)$")
 STANDARDIZED_IMPORT_SECTIONS = (
@@ -41,6 +44,11 @@ CREATE TABLE IF NOT EXISTS workbook_versions(
   id INTEGER PRIMARY KEY, source_file_id INTEGER, sha256 TEXT UNIQUE,
   version_number INTEGER, file_size INTEGER, imported_at TEXT,
   import_run_id INTEGER, processing_status TEXT
+);
+CREATE TABLE IF NOT EXISTS import_run_files(
+  import_run_id INTEGER NOT NULL, source_file_id INTEGER NOT NULL,
+  workbook_version_id INTEGER, relative_path TEXT NOT NULL, scan_status TEXT NOT NULL,
+  PRIMARY KEY(import_run_id, relative_path)
 );
 CREATE TABLE IF NOT EXISTS sheets(
   id INTEGER PRIMARY KEY, workbook_version_id INTEGER, sheet_name TEXT, profile_json TEXT
@@ -103,10 +111,31 @@ CREATE TABLE IF NOT EXISTS standardized_runs(
   id INTEGER PRIMARY KEY, workbook_version_id INTEGER, run_key TEXT,
   external_run_id TEXT, source_sheet TEXT, source_row INTEGER, source_cell TEXT,
   node TEXT, lot_id TEXT, wafer_id TEXT, part_id TEXT, stage TEXT, layer TEXT,
-  operation_no TEXT, tv TEXT, recipe_code TEXT, recipe_purpose TEXT,
+  operation_no TEXT, tv TEXT, recipe_code TEXT, recipe_code_key TEXT, recipe_purpose TEXT,
   por_start TEXT, por_end TEXT, tool_brand TEXT, tool_model TEXT, tool_version TEXT,
   process_start_time TEXT, process_end_time TEXT, tool_id TEXT, chamber TEXT,
   metadata_json TEXT, UNIQUE(workbook_version_id, run_key)
+);
+CREATE TABLE IF NOT EXISTS recipe_artifacts(
+  id INTEGER PRIMARY KEY, workbook_version_id INTEGER NOT NULL, block_id INTEGER,
+  artifact_type TEXT NOT NULL, raw_recipe_code TEXT, recipe_code_key TEXT,
+  code_source TEXT, source_sheet TEXT NOT NULL, source_cell TEXT,
+  confidence REAL NOT NULL, review_status TEXT NOT NULL, metadata_json TEXT,
+  UNIQUE(workbook_version_id, block_id, artifact_type)
+);
+CREATE TABLE IF NOT EXISTS run_artifact_links(
+  id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, artifact_id INTEGER NOT NULL,
+  relation_type TEXT NOT NULL, match_method TEXT NOT NULL, confidence REAL NOT NULL,
+  review_status TEXT NOT NULL, match_reason TEXT, created_import_run_id INTEGER,
+  UNIQUE(run_id, artifact_id, relation_type)
+);
+CREATE TABLE IF NOT EXISTS run_artifact_link_history(
+  id INTEGER PRIMARY KEY, original_link_id INTEGER NOT NULL,
+  run_id INTEGER NOT NULL, artifact_id INTEGER NOT NULL,
+  relation_type TEXT NOT NULL, match_method TEXT NOT NULL, confidence REAL NOT NULL,
+  review_status TEXT NOT NULL, match_reason TEXT, created_import_run_id INTEGER,
+  archived_import_run_id INTEGER NOT NULL, archived_at TEXT NOT NULL,
+  UNIQUE(original_link_id, archived_import_run_id)
 );
 CREATE TABLE IF NOT EXISTS standardized_links(
   id INTEGER PRIMARY KEY, run_id INTEGER, link_type TEXT, label TEXT,
@@ -149,6 +178,7 @@ CREATE TABLE IF NOT EXISTS standardized_log_signals(
 
 INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_versions_source ON workbook_versions(source_file_id, version_number);
+CREATE INDEX IF NOT EXISTS idx_import_run_files_version ON import_run_files(workbook_version_id);
 CREATE INDEX IF NOT EXISTS idx_sheets_version ON sheets(workbook_version_id);
 CREATE INDEX IF NOT EXISTS idx_blocks_sheet ON detected_blocks(sheet_id);
 CREATE INDEX IF NOT EXISTS idx_nodes_block_row ON data_nodes(block_id, source_row);
@@ -162,6 +192,7 @@ CREATE INDEX IF NOT EXISTS idx_standard_runs_tool ON standardized_runs(
 );
 CREATE INDEX IF NOT EXISTS idx_standard_runs_version ON standardized_runs(workbook_version_id);
 CREATE INDEX IF NOT EXISTS idx_standard_runs_recipe ON standardized_runs(recipe_code);
+CREATE INDEX IF NOT EXISTS idx_standard_runs_recipe_key ON standardized_runs(recipe_code_key);
 CREATE INDEX IF NOT EXISTS idx_standard_runs_external ON standardized_runs(external_run_id);
 CREATE INDEX IF NOT EXISTS idx_standard_runs_lot_wafer ON standardized_runs(lot_id, wafer_id);
 CREATE INDEX IF NOT EXISTS idx_standard_links_run ON standardized_links(run_id, link_type);
@@ -180,6 +211,19 @@ CREATE INDEX IF NOT EXISTS idx_standard_logs_run ON standardized_log_values(
 );
 CREATE INDEX IF NOT EXISTS idx_standard_log_signals_run ON standardized_log_signals(
   run_id, normalized_signal_name
+);
+CREATE INDEX IF NOT EXISTS idx_recipe_artifacts_code ON recipe_artifacts(
+  recipe_code_key, artifact_type, workbook_version_id
+);
+CREATE INDEX IF NOT EXISTS idx_recipe_artifacts_version ON recipe_artifacts(workbook_version_id);
+CREATE INDEX IF NOT EXISTS idx_run_artifact_links_run ON run_artifact_links(
+  run_id, relation_type, review_status
+);
+CREATE INDEX IF NOT EXISTS idx_run_artifact_links_artifact ON run_artifact_links(
+  artifact_id, review_status
+);
+CREATE INDEX IF NOT EXISTS idx_run_artifact_history_run ON run_artifact_link_history(
+  run_id, archived_import_run_id
 );
 """
 
@@ -201,6 +245,29 @@ def connect_database(database: Path, readonly: bool = False) -> sqlite3.Connecti
     return connection
 
 
+def _canonical_input_root(value: str | Path) -> str:
+    """Return a stable local identity for the directory represented by one database."""
+    return os.path.normcase(str(Path(value).expanduser().resolve(strict=False)))
+
+
+def _validate_input_root(connection: sqlite3.Connection, input_path: Path) -> None:
+    """Prevent equal relative paths from different roots being merged as one source."""
+    current = _canonical_input_root(input_path)
+    stored = {
+        _canonical_input_root(str(row[0]))
+        for row in connection.execute(
+            "SELECT DISTINCT input_path FROM import_runs "
+            "WHERE status='completed' AND COALESCE(input_path,'')<>''"
+        )
+    }
+    if stored and stored != {current}:
+        raise ValueError(
+            "這個資料庫已綁定另一個 Excel 根目錄。為避免不同資料夾中相同相對路徑"
+            "被誤認為同一來源，請改用原根目錄、選擇兩者的共同上層重新建立資料庫，"
+            "或為這個資料夾使用另一個資料庫。"
+        )
+
+
 def _ensure_column(connection: sqlite3.Connection, table: str, column: str, definition: str) -> None:
     columns = {row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')}
     if column not in columns:
@@ -220,16 +287,53 @@ def initialize_database(database: Path) -> None:
         _ensure_column(connection, "extracted_fields", "field_role", "TEXT DEFAULT 'unknown'")
         _ensure_column(connection, "validation_issues", "severity", "TEXT DEFAULT 'warning'")
         _ensure_column(connection, "validation_issues", "resolved_at", "TEXT")
+        _ensure_column(connection, "standardized_runs", "recipe_code_key", "TEXT")
+        for row_id, recipe_code in connection.execute(
+            "SELECT id,recipe_code FROM standardized_runs "
+            "WHERE recipe_code IS NOT NULL AND COALESCE(recipe_code_key,'')=''"
+        ):
+            connection.execute(
+                "UPDATE standardized_runs SET recipe_code_key=? WHERE id=?",
+                (normalize_recipe_code(recipe_code), int(row_id)),
+            )
         connection.executescript(INDEXES)
 
 
 def existing_hashes(database: Path) -> set[str]:
-    """Return hashes already imported, without creating a missing database."""
+    """Return hashes that can be skipped without missing a Main-index upgrade.
+
+    Databases created before Main-only parsing may already contain the raw
+    worksheet snapshot but no ``standardized_runs``.  An explicitly named Main
+    workbook/sheet is intentionally left out once so the current parser can
+    populate the directory against that same immutable workbook version.
+    """
     if not database.exists():
         return set()
     initialize_database(database)
     with connect_database(database, readonly=True) as connection:
-        return {row[0] for row in connection.execute("SELECT sha256 FROM workbook_versions")}
+        rows = connection.execute(
+            "SELECT wv.sha256,sf.file_name,"
+            "EXISTS(SELECT 1 FROM standardized_runs sr WHERE sr.workbook_version_id=wv.id),"
+            "EXISTS(SELECT 1 FROM sheets sh WHERE sh.workbook_version_id=wv.id "
+            "AND LOWER(TRIM(sh.sheet_name))='main') "
+            "FROM workbook_versions wv JOIN source_files sf ON sf.id=wv.source_file_id"
+        )
+        skippable: set[str] = set()
+        for digest, file_name, has_runs, has_main_sheet in rows:
+            stem_key = re.sub(
+                r"[^a-z0-9]+",
+                "",
+                normalize_recipe_code(Path(str(file_name)).stem),
+            )
+            explicitly_main = bool(has_main_sheet) or stem_key in {
+                "main",
+                "mainindex",
+                "recipeindex",
+                "experimentindex",
+            }
+            if bool(has_runs) or not explicitly_main:
+                skippable.add(str(digest))
+        return skippable
 
 
 def _source_row(coordinate: str) -> int | None:
@@ -282,9 +386,9 @@ def _import_standardized(
         run_id = connection.execute(
             "INSERT INTO standardized_runs(workbook_version_id,run_key,external_run_id,"
             "source_sheet,source_row,source_cell,node,lot_id,wafer_id,part_id,stage,layer,"
-            "operation_no,tv,recipe_code,recipe_purpose,por_start,por_end,tool_brand,tool_model,"
+            "operation_no,tv,recipe_code,recipe_code_key,recipe_purpose,por_start,por_end,tool_brand,tool_model,"
             "tool_version,process_start_time,process_end_time,tool_id,chamber,metadata_json) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 version_id,
                 item["run_key"],
@@ -301,6 +405,7 @@ def _import_standardized(
                 _raw_text(item.get("operation_no")),
                 _raw_text(item.get("tv")),
                 _raw_text(item.get("recipe_code")),
+                normalize_recipe_code(item.get("recipe_code")) or None,
                 _raw_text(item.get("recipe_purpose")),
                 _raw_text(item.get("por_start")),
                 _raw_text(item.get("por_end")),
@@ -493,6 +598,11 @@ def import_result(result: dict[str, Any], database: Path, input_path: Path) -> d
         "standardized_measurements": 0,
         "standardized_log_signals": 0,
         "standardized_log_values": 0,
+        "cross_file_artifacts": 0,
+        "cross_file_source_pages": 0,
+        "cross_file_confirmed_links": 0,
+        "cross_file_review_links": 0,
+        "reprocessed_files": 0,
     }
     sheets_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
     blocks_by_sheet: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
@@ -517,32 +627,97 @@ def import_result(result: dict[str, Any], database: Path, input_path: Path) -> d
             standardized_by_file[str(item["relative_path"])][section].append(item)
 
     now = datetime.now(timezone.utc).isoformat()
+    import_issues = list(result["issues"])
     connection = connect_database(database)
     try:
+        _validate_input_root(connection, input_path)
         connection.execute("BEGIN IMMEDIATE")
         run_id = connection.execute(
             "INSERT INTO import_runs(started_at,status,input_path,report_json) VALUES(?,?,?,?)",
             (now, "running", str(input_path), "{}"),
         ).lastrowid
+        assert run_id is not None
         for file_record in result["files"]:
-            existing = connection.execute(
-                "SELECT id FROM workbook_versions WHERE sha256=?", (file_record["sha256"],)
-            ).fetchone()
-            if existing:
-                report["skipped_files"] += 1
-                continue
+            relative_path = str(file_record["relative_path"])
             source = connection.execute(
                 "SELECT id FROM source_files WHERE relative_path=?",
-                (file_record["relative_path"],),
+                (relative_path,),
             ).fetchone()
             if source:
-                source_id = source[0]
+                source_id = int(source[0])
             else:
-                source_id = connection.execute(
+                inserted_source_id = connection.execute(
                     "INSERT INTO source_files(relative_path,file_name) VALUES(?,?)",
-                    (file_record["relative_path"], file_record["file_name"]),
+                    (relative_path, file_record["file_name"]),
                 ).lastrowid
+                assert inserted_source_id is not None
+                source_id = int(inserted_source_id)
                 report["new_files"] += 1
+            existing = connection.execute(
+                "SELECT id,source_file_id FROM workbook_versions WHERE sha256=?",
+                (file_record["sha256"],),
+            ).fetchone()
+            if existing:
+                if int(existing[1]) == source_id:
+                    sections = standardized_by_file.get(relative_path, {})
+                    has_existing_runs = bool(
+                        connection.execute(
+                            "SELECT 1 FROM standardized_runs WHERE workbook_version_id=? LIMIT 1",
+                            (int(existing[0]),),
+                        ).fetchone()
+                    )
+                    should_reprocess = bool(
+                        file_record.get("status") != "unchanged"
+                        and sections.get("standardized_runs")
+                        and not has_existing_runs
+                    )
+                    connection.execute(
+                        "INSERT INTO import_run_files(import_run_id,source_file_id,"
+                        "workbook_version_id,relative_path,scan_status) VALUES(?,?,?,?,?)",
+                        (
+                            int(run_id),
+                            source_id,
+                            int(existing[0]),
+                            relative_path,
+                            "reprocessed" if should_reprocess else "unchanged",
+                        ),
+                    )
+                    if should_reprocess:
+                        _import_standardized(
+                            connection,
+                            sections,
+                            int(existing[0]),
+                            report,
+                        )
+                        report["reprocessed_files"] += 1
+                    else:
+                        report["skipped_files"] += 1
+                else:
+                    report["skipped_files"] += 1
+                    connection.execute(
+                        "INSERT INTO import_run_files(import_run_id,source_file_id,"
+                        "workbook_version_id,relative_path,scan_status) VALUES(?,?,?,?,?)",
+                        (
+                            int(run_id),
+                            source_id,
+                            None,
+                            relative_path,
+                            "duplicate_content_conflict",
+                        ),
+                    )
+                    import_issues.append(
+                        {
+                            "type": "duplicate_content_different_path",
+                            "file": file_record.get("file_name"),
+                            "message": (
+                                "這個檔案與資料庫中另一個路徑的檔案內容完全相同；"
+                                "為避免來源路徑被誤認，本次不建立跨檔關聯。"
+                            ),
+                            "relative_path": relative_path,
+                            "severity": "warning",
+                        }
+                    )
+                continue
             version = connection.execute(
                 "SELECT COALESCE(MAX(version_number),0)+1 FROM workbook_versions "
                 "WHERE source_file_id=?",
@@ -555,6 +730,17 @@ def import_result(result: dict[str, Any], database: Path, input_path: Path) -> d
                  run_id, file_record["status"]),
             ).lastrowid
             assert version_id is not None
+            connection.execute(
+                "INSERT INTO import_run_files(import_run_id,source_file_id,workbook_version_id,"
+                "relative_path,scan_status) VALUES(?,?,?,?,?)",
+                (
+                    int(run_id),
+                    source_id,
+                    int(version_id),
+                    relative_path,
+                    str(file_record.get("status") or "unknown"),
+                ),
+            )
             report["new_versions"] += 1
             for profile in sheets_by_file[file_record["relative_path"]]:
                 sheet_id = connection.execute(
@@ -633,12 +819,20 @@ def import_result(result: dict[str, Any], database: Path, input_path: Path) -> d
                 int(version_id),
                 report,
             )
+        cross_file_report = refresh_cross_file_directory(connection, int(run_id))
+        report["cross_file_artifacts"] = cross_file_report["artifacts"]
+        report["cross_file_source_pages"] = cross_file_report["source_pages"]
+        report["cross_file_confirmed_links"] = cross_file_report["confirmed_links"]
+        report["cross_file_review_links"] = cross_file_report["review_links"]
+        report["cross_file_unmatched_artifacts"] = cross_file_report["unmatched_artifacts"]
+        report["cross_file_conflict_artifacts"] = cross_file_report["conflict_artifacts"]
+        report["warnings"] = len(import_issues)
         connection.executemany(
             "INSERT INTO validation_issues(import_run_id,issue_type,file_name,message,details_json,"
             "severity) VALUES(?,?,?,?,?,?)",
             [(run_id, issue.get("type"), issue.get("file"), issue.get("message"),
               json.dumps(issue, ensure_ascii=False), issue.get("severity", "warning"))
-             for issue in result["issues"]],
+             for issue in import_issues],
         )
         report["elapsed_seconds"] = round(time.perf_counter() - started, 3)
         completed = datetime.now(timezone.utc).isoformat()

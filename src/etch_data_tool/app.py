@@ -24,19 +24,22 @@ from etch_data_tool.analysis import (
 from etch_data_tool.database import connect_database, initialize_database
 from etch_data_tool.excel_launcher import open_excel_at_cell
 from etch_data_tool.engineer_workflow import (
-    DETAIL_TABS,
     Y_AGGREGATIONS,
     build_xy_export,
     detail_grid,
+    detail_sections,
     detail_source_location,
+    search_source_sheets,
     search_standardized_runs,
     selected_standardized_runs,
+    source_sheet_count,
     standardized_run_count,
     standardized_run_detail,
     xy_export_zip,
     xy_variable_catalog,
 )
 from etch_data_tool.import_service import import_directory
+from etch_data_tool.recipe_directory import lookup_recipe_code, suggest_recipe_codes
 from etch_data_tool.recipe_analysis import (
     analysis_ready_long,
     analysis_ready_wide,
@@ -100,6 +103,7 @@ def _count(database: Path, table: str) -> int:
         "extracted_fields",
         "image_metadata",
         "standardized_runs",
+        "recipe_artifacts",
     }
     if table not in allowed:
         raise ValueError("Unsupported table")
@@ -729,13 +733,17 @@ def _run_label(run: dict[str, object]) -> str:
 def _open_selected_source(detail: dict[str, object], tab: str, button_key: str) -> None:
     location = detail_source_location(detail, tab)
     run = cast(dict[str, object], detail["_run"])
-    source_path = Path(str(run.get("_source_path") or ""))
-    sync = _source_sync(source_path, str(run.get("_sha256") or ""))
     if location is None:
         st.info("這份實驗沒有記錄此分頁的來源連結。")
         return
+    source_path = Path(
+        str(location.get("source_path") or run.get("_source_path") or "")
+    )
+    imported_sha256 = str(location.get("sha256") or run.get("_sha256") or "")
+    sync = _source_sync(source_path, imported_sha256)
+    relative_path = str(location.get("relative_path") or run.get("relative_path") or "")
     st.caption(
-        f"原始位置：{run.get('relative_path')} › {location['sheet']}!{location['cell']}"
+        f"原始位置：{relative_path} › {location['sheet']}!{location['cell']}"
     )
     with st.expander("複製原始 Excel 路徑"):
         st.code(str(source_path), language=None)
@@ -753,122 +761,523 @@ def _open_selected_source(detail: dict[str, object], tab: str, button_key: str) 
             st.error(f"無法開啟 Excel：{exc}")
 
 
-def _standardized_search_page(database: Path) -> None:
-    """Render the standard-template search, main view and linked details."""
-    st.header("搜尋實驗")
-    st.caption("用 Recipe code、實驗編號、Lot、Wafer、站點或機台搜尋，再點入標準模板分頁。")
-    query = st.text_input(
-        "搜尋 Recipe code 或 main 資訊",
-        placeholder="例如 FAKE-RCP-A、SYN-RUN-01、LOT-SYN、TOOL-SYN-01",
-    )
-    result_count = standardized_run_count(database, query)
-    if not result_count:
-        st.info("找不到符合的標準格式實驗。請縮短關鍵字，或先到『匯入資料』重新匯入。")
+def _render_other_source_results(database: Path, query: str) -> None:
+    """Show a raw-search fallback for every layout that was successfully imported."""
+    if not query.strip():
         return
-    page_size = 300
-    page_count = (result_count + page_size - 1) // page_size
-    page_number = 1
-    if page_count > 1:
-        page_number = int(
-            st.number_input(
-                "結果頁",
-                min_value=1,
-                max_value=page_count,
-                value=1,
-                step=1,
-                help=f"共有 {result_count} 筆；每頁顯示 {page_size} 筆。",
-            )
-        )
-    results = search_standardized_runs(
-        database,
-        query,
-        limit=page_size,
-        offset=(page_number - 1) * page_size,
+    total = source_sheet_count(database, query)
+    if not total:
+        return
+    st.divider()
+    st.subheader("同分頁資料庫快照")
+    st.success(f"找到 {total} 個相關工作表。")
+    st.caption(
+        "這裡保留非標準格式、尚未配對或只有單一分頁的資料。"
+        "找到來源不代表已自動放進 X/Y 分析。"
     )
-
-    selected_ids = _selection_state(database)
-    table_rows = [
-        {
-            "選取": int(item["_run_id"]) in selected_ids,
-            "Experiment ID": item.get("experiment_id") or "",
-            "RCP code": item.get("recipe_code") or "",
-            "node": item.get("node") or "",
-            "lot ID": item.get("lot_id") or "",
-            "wafer ID": item.get("wafer_id") or "",
-            "stage": item.get("stage") or "",
-            "layer": item.get("layer") or "",
-            "tool model": item.get("tool_model") or "",
-            "tool version": item.get("tool_version") or "",
-            "tool ID": item.get("tool_id") or "",
-            "chamber": item.get("chamber") or "",
-            "_run_id": int(item["_run_id"]),
-        }
-        for item in results
-    ]
-    page_note = f"；目前第 {page_number}/{page_count} 頁" if page_count > 1 else ""
-    st.success(f"找到 {result_count} 筆實驗{page_note}；已選 {len(selected_ids)} 筆準備匯出。")
-    edited = st.data_editor(
-        pd.DataFrame(table_rows),
-        **_stretch_kwargs(st.data_editor),
-        height=min(560, 84 + len(table_rows) * 35),
+    sources = search_source_sheets(database, query, limit=200)
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "檔案": item.get("relative_path"),
+                    "分頁": item.get("sheet_name"),
+                    "資料區塊": item.get("block_count"),
+                    "已辨識欄位值": item.get("field_count"),
+                }
+                for item in sources
+            ]
+        ),
+        **_stretch_kwargs(st.dataframe),
         hide_index=True,
-        disabled=[
-            "Experiment ID", "RCP code", "node", "lot ID", "wafer ID", "stage",
-            "layer", "tool model", "tool version", "tool ID", "chamber",
-        ],
-        column_config={
-            "選取": st.column_config.CheckboxColumn("選取", help="勾選後加入 X/Y 匯出清單"),
-            "_run_id": None,
-        },
-        key="standardized_search_results",
+        height=min(420, 84 + len(sources) * 35),
     )
-    action_columns = st.columns([1, 1, 3])
-    if action_columns[0].button("更新選取清單", type="primary"):
-        visible_ids = {int(row["_run_id"]) for row in table_rows}
-        checked_ids = {
-            int(row["_run_id"])
-            for _, row in edited.iterrows()
-            if bool(row["選取"])
-        }
-        _save_selection(database, (selected_ids - visible_ids) | checked_ids)
-        st.rerun()
-    if action_columns[1].button("清空全部選取", disabled=not selected_ids):
-        _save_selection(database, set())
-        st.rerun()
-
-    by_id = {int(item["_run_id"]): item for item in results}
-    run_id = st.selectbox(
-        "查看一筆實驗",
-        list(by_id),
-        format_func=lambda value: _run_label(by_id[int(value)]),
+    if total > len(sources):
+        st.caption(f"共有 {total} 個分頁；目前先顯示前 {len(sources)} 個，請增加關鍵字縮小範圍。")
+    by_sheet = {int(item["_sheet_id"]): item for item in sources}
+    sheet_id = st.selectbox(
+        "查看一份其他來源",
+        list(by_sheet),
+        format_func=lambda value: (
+            f"{by_sheet[int(value)]['relative_path']} › {by_sheet[int(value)]['sheet_name']}"
+        ),
+        key="other_source_sheet",
     )
-    detail = standardized_run_detail(database, int(run_id))
-    counts = cast(dict[str, int], detail["counts"])
-    summary_columns = st.columns(4)
-    summary_columns[0].metric("Recipe steps", counts["recipe_steps"])
-    summary_columns[1].metric("可用 Recipe 數值", counts["numeric_x"])
-    summary_columns[2].metric("TEM 原始數值點", counts["numeric_y_points"])
-    summary_columns[3].metric("Log 原始點", counts["log_points"])
+    source = by_sheet[int(sheet_id)]
+    try:
+        window = database_sheet_window(
+            database,
+            str(source["relative_path"]),
+            int(source["version_number"]),
+            str(source["sheet_name"]),
+            [str(source.get("first_cell") or "A1")],
+            maximum_rows=80,
+            maximum_columns=30,
+        )
+        st.dataframe(
+            style_source_window(window),
+            **_stretch_kwargs(st.dataframe),
+            height=min(760, 120 + len(window.frame) * 34),
+        )
+        st.caption(window.note)
+    except (KeyError, OSError, ValueError) as exc:
+        st.info(f"此分頁沒有可重建的資料區塊，但仍可開啟原始 Excel：{exc}")
+    source_path = Path(str(source.get("_source_path") or ""))
+    sync = _source_sync(source_path, str(source.get("_sha256") or ""))
+    st.caption(
+        f"原始位置：{source.get('relative_path')} › "
+        f"{source.get('sheet_name')}!{source.get('first_cell') or 'A1'}"
+    )
+    if sync.status != "synchronized":
+        st.warning(f"{sync.message} 請重新匯入後再開啟，避免看到不同版本。")
+    if st.button("在原始 Excel 開啟這份資料", disabled=sync.status != "synchronized"):
+        try:
+            open_excel_at_cell(
+                source_path,
+                str(source["sheet_name"]),
+                str(source.get("first_cell") or "A1"),
+            )
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            st.error(f"無法開啟 Excel：{exc}")
 
+
+def _render_code_source_page(
+    database: Path,
+    source: dict[str, Any],
+    *,
+    key_prefix: str,
+) -> None:
+    """Render one indexed source page without exposing internal trace fields."""
+    status = str(source.get("review_status") or "available")
+    if status == "linked":
+        st.success("此來源已和 Main 關係連結。")
+    elif status == "review_required":
+        st.warning("同一 code 有多個來源或內容衝突；全部保留供核對，目前不自動選定。")
+    else:
+        st.info("已由 Recipe code 找到來源；沒有 Main 也可以直接查看。")
+    relative_path = str(source.get("relative_path") or "")
+    sheet_name = str(source.get("sheet_name") or "")
+    source_cell = str(source.get("source_cell") or "A1")
+    st.caption(f"原始位置：{relative_path} › {sheet_name}!{source_cell}")
+    try:
+        window = database_sheet_window(
+            database,
+            relative_path,
+            int(source.get("_version_number") or 0),
+            sheet_name,
+            [source_cell],
+            maximum_rows=120,
+            maximum_columns=35,
+        )
+        st.dataframe(
+            style_source_window(window),
+            **_stretch_kwargs(st.dataframe),
+            height=min(820, 120 + len(window.frame) * 34),
+        )
+        st.caption(window.note)
+    except (KeyError, OSError, ValueError) as exc:
+        st.info(f"此頁仍可開啟原始 Excel，但目前沒有可重建的網格：{exc}")
+    source_path = Path(str(source.get("_source_path") or ""))
+    with st.expander("複製原始 Excel 路徑"):
+        st.code(str(source_path), language=None)
+    if st.button("檢查同步並在 Excel 開啟", key=f"{key_prefix}_open"):
+        sync = _source_sync(source_path, str(source.get("_sha256") or ""))
+        if sync.status != "synchronized":
+            st.warning(f"{sync.message} 請重新匯入後再開啟，避免看到不同版本。")
+        else:
+            try:
+                open_excel_at_cell(source_path, sheet_name, source_cell)
+                st.toast(f"已開啟 {sheet_name}!{source_cell}")
+            except (FileNotFoundError, OSError, ValueError) as exc:
+                st.error(f"無法開啟 Excel：{exc}")
+
+
+def _render_code_main_detail(
+    database: Path,
+    main_entries: list[dict[str, Any]],
+    *,
+    recipe_code_key: str,
+) -> None:
+    """Show optional Main enrichment while keeping it out of the lookup prerequisite."""
+    st.subheader("Main 補充資訊（有資料才顯示）")
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "Experiment ID": item.get("experiment_id"),
+                    "RCP code": item.get("recipe_code"),
+                    "node": item.get("node"),
+                    "lot ID": item.get("lot_id"),
+                    "wafer ID": item.get("wafer_id"),
+                    "stage": item.get("stage"),
+                    "layer": item.get("layer"),
+                    "tool model": item.get("tool_model"),
+                    "tool version": item.get("tool_version"),
+                    "tool ID": item.get("tool_id"),
+                    "chamber": item.get("chamber"),
+                }
+                for item in main_entries
+            ]
+        ),
+        **_stretch_kwargs(st.dataframe),
+        hide_index=True,
+        height=min(420, 84 + len(main_entries) * 35),
+    )
+    by_run = {int(item["_run_id"]): item for item in main_entries}
+    run_id = int(
+        st.selectbox(
+            "查看一筆 Main 實驗",
+            list(by_run),
+            format_func=lambda value: (
+                f"{by_run[int(value)].get('experiment_id') or '無 Experiment ID'} ｜ "
+                f"{by_run[int(value)].get('tool_id') or '無機台'} / "
+                f"{by_run[int(value)].get('chamber') or '無腔體'}"
+            ),
+            key=f"code_main_{recipe_code_key}",
+        )
+    )
+    selected = _selection_state(database)
+    if st.button(
+        "加入 X/Y 選取清單" if run_id not in selected else "已在 X/Y 選取清單",
+        disabled=run_id in selected,
+        key=f"code_add_run_{recipe_code_key}_{run_id}",
+    ):
+        _save_selection(database, selected | {run_id})
+        st.rerun()
+    detail = standardized_run_detail(database, run_id)
+    sections = detail_sections(detail)
+    labels = {str(item["key"]): str(item["label"]) for item in sections}
+    for integrated_key in ("main", "tool model", "tool RCP", "log", "data"):
+        if integrated_key in labels:
+            labels[integrated_key] = integrated_key
     st.subheader("標準模板內容")
     tab = st.radio(
         "查看分頁",
-        list(DETAIL_TABS),
+        list(labels),
+        format_func=lambda value: labels[str(value)],
         horizontal=True,
-        key=f"detail_tab_{run_id}",
+        key=f"code_detail_{recipe_code_key}_{run_id}",
     )
-    grid = detail_grid(detail, tab)
-    if grid:
-        st.dataframe(
-            pd.DataFrame(grid),
-            **_stretch_kwargs(st.dataframe),
-            hide_index=True,
-            height=min(700, 86 + len(grid) * 35),
-        )
+    if str(tab).startswith("related:"):
+        location = detail_source_location(detail, str(tab))
+        if location is not None:
+            window = database_sheet_window(
+                database,
+                str(location["relative_path"]),
+                int(location["version_number"]),
+                str(location["sheet"]),
+                [str(location["cell"])],
+                maximum_rows=100,
+                maximum_columns=35,
+            )
+            st.dataframe(
+                style_source_window(window),
+                **_stretch_kwargs(st.dataframe),
+                height=min(820, 120 + len(window.frame) * 34),
+            )
     else:
-        st.info(f"此實驗在 {tab} 沒有可顯示的內容；原始空白不會被建立成假資料。")
-    _open_selected_source(detail, tab, f"open_source_{run_id}_{tab}")
-    st.caption("畫面顯示的是資料庫中的匯入版本；原始 Excel 改動後必須重新匯入才會更新。")
+        grid = detail_grid(detail, str(tab))
+        if grid:
+            st.dataframe(
+                pd.DataFrame(grid),
+                **_stretch_kwargs(st.dataframe),
+                hide_index=True,
+                height=min(700, 86 + len(grid) * 35),
+            )
+    _open_selected_source(
+        detail,
+        str(tab),
+        f"code_open_main_{recipe_code_key}_{run_id}_{tab}",
+    )
+
+
+def _recipe_code_directory_page(database: Path) -> None:
+    """Render the scalable Recipe-code-first workflow for heterogeneous Excel."""
+    if not _count(database, "recipe_artifacts") and not _count(database, "standardized_runs"):
+        _search_page(database)
+        return
+    st.header("搜尋實驗")
+    st.caption(
+        "先用完整 Recipe code 走索引查詢；不要求標準 Main，也不需要所有 Excel 格式一致。"
+    )
+    entered = st.text_input(
+        "搜尋 Recipe code 或 main 資訊",
+        value=str(st.session_state.get("recipe_code_input", "")),
+        placeholder="輸入完整 code，例如 RCP-A-001",
+    )
+    if entered.strip() != str(st.session_state.get("recipe_code_input", "")).strip():
+        st.session_state["recipe_code_input"] = entered.strip()
+        st.session_state.pop("recipe_code_suggestions", None)
+
+    with st.expander("只記得 code 開頭，列出少量候選"):
+        with st.form("recipe_prefix_form"):
+            prefix = st.text_input(
+                "Recipe code 開頭",
+                placeholder="至少輸入可縮小範圍的前綴",
+            )
+            find_prefix = st.form_submit_button("找候選 code")
+        if find_prefix:
+            st.session_state["recipe_code_suggestions"] = suggest_recipe_codes(
+                database,
+                prefix,
+                limit=30,
+            )
+        suggestions = st.session_state.get("recipe_code_suggestions", [])
+        if suggestions:
+            by_key = {str(item["recipe_code_key"]): item for item in suggestions}
+            suggestion_key = st.selectbox(
+                "候選 Recipe code",
+                list(by_key),
+                format_func=lambda key: (
+                    f"{by_key[key]['recipe_code']} ｜ {by_key[key]['source_count']} 個來源"
+                ),
+            )
+            if st.button("查詢這個候選 code"):
+                st.session_state["recipe_code_input"] = str(
+                    by_key[str(suggestion_key)]["recipe_code"]
+                )
+                st.rerun()
+        elif find_prefix:
+            st.info("找不到此前綴；請確認拼字，或使用下方一般關鍵字搜尋。")
+
+    query = entered.strip()
+    if query:
+        result = lookup_recipe_code(database, query, include_private=True)
+        if not result["found"]:
+            st.warning("找不到完全相同的 Recipe code。系統沒有用相似字串替你猜配對。")
+        else:
+            metrics = st.columns(2)
+            metrics[0].metric("相關來源頁", int(result["source_count"]))
+            metrics[1].metric("Main 補充紀錄", int(result["main_entry_count"]))
+            sources = cast(list[dict[str, Any]], result["sources"])
+            if sources:
+                st.subheader("Recipe code 相關來源")
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {
+                                "檔案": item.get("relative_path"),
+                                "分頁": item.get("sheet_name"),
+                                "內容角色": item.get("artifact_type"),
+                                "狀態": {
+                                    "linked": "已連結",
+                                    "review_required": "待確認",
+                                    "available": "可查看",
+                                }.get(str(item.get("review_status")), "可查看"),
+                                "資料區塊": item.get("block_count"),
+                            }
+                            for item in sources
+                        ]
+                    ),
+                    **_stretch_kwargs(st.dataframe),
+                    hide_index=True,
+                    height=min(420, 84 + len(sources) * 35),
+                )
+                source_index = int(
+                    st.selectbox(
+                        "查看一份來源",
+                        list(range(len(sources))),
+                        format_func=lambda index: (
+                            f"{sources[int(index)].get('relative_path')} › "
+                            f"{sources[int(index)].get('sheet_name')}"
+                        ),
+                        key=f"code_source_{result['recipe_code_key']}",
+                    )
+                )
+                _render_code_source_page(
+                    database,
+                    sources[source_index],
+                    key_prefix=f"code_source_{result['recipe_code_key']}_{source_index}",
+                )
+            else:
+                st.info("此 code 目前只有 Main 索引，尚未找到獨立來源頁。")
+            main_entries = cast(list[dict[str, Any]], result["main_entries"])
+            if main_entries:
+                _render_code_main_detail(
+                    database,
+                    main_entries,
+                    recipe_code_key=str(result["recipe_code_key"]),
+                )
+            else:
+                st.caption("沒有 Main 不影響來源查詢；Main 僅在存在時補充實驗與機台資訊。")
+
+    with st.expander("沒有完整 Recipe code：改用檔名、分頁或內容關鍵字"):
+        fallback = st.text_input("想找什麼？", key="code_fallback_keyword")
+        if fallback.strip():
+            _render_other_source_results(database, fallback)
+
+
+def _standardized_search_page(database: Path) -> None:
+    """Render the Main directory and a non-standard worksheet fallback together."""
+    if standardized_run_count(database) == 0:
+        _search_page(database)
+        return
+    st.header("搜尋實驗")
+    st.caption(
+        "Main 會成為 Recipe code 目錄；相關 Recipe／Data 可以位於其他單頁 Excel。"
+    )
+    query = st.text_input(
+        "搜尋 Recipe code 或 main 資訊",
+        placeholder="例如 RCP-A、實驗編號、Lot、Wafer、機台或單頁 Excel 檔名",
+    )
+    result_count = standardized_run_count(database, query)
+    results: list[dict[str, Any]] = []
+    if result_count:
+        page_size = 300
+        page_count = (result_count + page_size - 1) // page_size
+        page_number = 1
+        if page_count > 1:
+            page_number = int(
+                st.number_input(
+                    "結果頁",
+                    min_value=1,
+                    max_value=page_count,
+                    value=1,
+                    step=1,
+                    help=f"共有 {result_count} 筆；每頁顯示 {page_size} 筆。",
+                )
+            )
+        results = search_standardized_runs(
+            database,
+            query,
+            limit=page_size,
+            offset=(page_number - 1) * page_size,
+        )
+        selected_ids = _selection_state(database)
+        table_rows = [
+            {
+                "選取": int(item["_run_id"]) in selected_ids,
+                "Experiment ID": item.get("experiment_id") or "",
+                "RCP code": item.get("recipe_code") or "",
+                "node": item.get("node") or "",
+                "lot ID": item.get("lot_id") or "",
+                "wafer ID": item.get("wafer_id") or "",
+                "stage": item.get("stage") or "",
+                "layer": item.get("layer") or "",
+                "tool model": item.get("tool_model") or "",
+                "tool version": item.get("tool_version") or "",
+                "tool ID": item.get("tool_id") or "",
+                "chamber": item.get("chamber") or "",
+                "_run_id": int(item["_run_id"]),
+            }
+            for item in results
+        ]
+        page_note = f"；目前第 {page_number}/{page_count} 頁" if page_count > 1 else ""
+        st.success(
+            f"Main 目錄找到 {result_count} 個 code／實驗{page_note}；"
+            f"已選 {len(selected_ids)} 筆準備匯出。"
+        )
+        edited = st.data_editor(
+            pd.DataFrame(table_rows),
+            **_stretch_kwargs(st.data_editor),
+            height=min(560, 84 + len(table_rows) * 35),
+            hide_index=True,
+            disabled=[
+                "Experiment ID", "RCP code", "node", "lot ID", "wafer ID", "stage",
+                "layer", "tool model", "tool version", "tool ID", "chamber",
+            ],
+            column_config={
+                "選取": st.column_config.CheckboxColumn("選取", help="勾選後加入 X/Y 匯出清單"),
+                "_run_id": None,
+            },
+            key="standardized_search_results",
+        )
+        action_columns = st.columns([1, 1, 3])
+        if action_columns[0].button("更新選取清單", type="primary"):
+            visible_ids = {int(row["_run_id"]) for row in table_rows}
+            checked_ids = {
+                int(row["_run_id"])
+                for _, row in edited.iterrows()
+                if bool(row["選取"])
+            }
+            _save_selection(database, (selected_ids - visible_ids) | checked_ids)
+            st.rerun()
+        if action_columns[1].button("清空全部選取", disabled=not selected_ids):
+            _save_selection(database, set())
+            st.rerun()
+
+        by_id = {int(item["_run_id"]): item for item in results}
+        run_id = st.selectbox(
+            "查看一個 Recipe code／實驗",
+            list(by_id),
+            format_func=lambda value: _run_label(by_id[int(value)]),
+        )
+        detail = standardized_run_detail(database, int(run_id))
+        counts = cast(dict[str, int], detail["counts"])
+        summary_columns = st.columns(4)
+        summary_columns[0].metric("Recipe steps", counts["recipe_steps"])
+        summary_columns[1].metric("可用 Recipe 數值", counts["numeric_x"])
+        summary_columns[2].metric("TEM 原始數值點", counts["numeric_y_points"])
+        summary_columns[3].metric("跨檔相關來源", counts.get("related_sources", 0))
+
+        st.subheader("標準模板內容")
+        st.caption("從 Main 目錄查看同檔分頁或已配對的單頁 Recipe／Data Excel。")
+        sections = detail_sections(detail)
+        labels = {str(item["key"]): str(item["label"]) for item in sections}
+        for integrated_key in ("main", "tool model", "tool RCP", "log", "data"):
+            if integrated_key in labels:
+                labels[integrated_key] = integrated_key
+        tab = st.radio(
+            "查看分頁",
+            list(labels),
+            format_func=lambda value: labels[str(value)],
+            horizontal=True,
+            key=f"detail_tab_{run_id}",
+        )
+        if str(tab).startswith("related:"):
+            location = detail_source_location(detail, str(tab))
+            source = next(
+                item
+                for item in detail.get("related_sources", [])
+                if int(item["artifact_id"]) == int(str(tab).split(":", 1)[1])
+            )
+            if source.get("review_status") in {"confirmed", "approved"}:
+                st.success(f"已連結：{source.get('match_reason') or 'Recipe code 精確相符'}")
+            else:
+                st.warning(
+                    "這是待確認候選，不會自動進入 X/Y 匯出。"
+                    f"原因：{source.get('match_reason') or '配對證據不足'}"
+                )
+            if location is not None:
+                try:
+                    window = database_sheet_window(
+                        database,
+                        str(location["relative_path"]),
+                        int(location["version_number"]),
+                        str(location["sheet"]),
+                        [str(location["cell"])],
+                        maximum_rows=100,
+                        maximum_columns=35,
+                    )
+                    st.dataframe(
+                        style_source_window(window),
+                        **_stretch_kwargs(st.dataframe),
+                        height=min(820, 120 + len(window.frame) * 34),
+                    )
+                    st.caption(window.note)
+                except (KeyError, OSError, ValueError) as exc:
+                    st.info(f"無法重建此資料區塊的網格：{exc}")
+        else:
+            grid = detail_grid(detail, str(tab))
+            if grid:
+                st.dataframe(
+                    pd.DataFrame(grid),
+                    **_stretch_kwargs(st.dataframe),
+                    hide_index=True,
+                    height=min(700, 86 + len(grid) * 35),
+                )
+            else:
+                st.info("這個資料角色目前沒有內容；系統不會用附近數值補成假資料。")
+        _open_selected_source(detail, str(tab), f"open_source_{run_id}_{tab}")
+        st.caption("畫面固定顯示資料庫匯入版本；原始 Excel 修改後必須重新匯入。")
+    elif query.strip():
+        st.info("Main 目錄沒有符合項目；正在下方搜尋所有非標準與單頁 Excel。")
+
+    _render_other_source_results(database, query)
+    if not result_count and query.strip() and not source_sheet_count(database, query):
+        st.info("找不到符合資料。請縮短關鍵字，或先到『匯入資料』重新匯入。")
+    elif not result_count and not query.strip():
+        st.info("請輸入 Recipe code、檔名或資料中的關鍵字，搜尋所有已匯入 Excel。")
 
 
 def _xy_export_page(database: Path) -> None:
@@ -1014,15 +1423,29 @@ def _import_page(database: Path) -> None:
         if not folder.exists() or not folder.is_dir():
             st.error("找不到資料夾，請確認路徑。")
             return
-        with st.spinner("正在檢查與匯入，其他使用者仍可查詢既有資料……"):
-            result, report = import_directory(folder, database)
+        try:
+            with st.spinner("正在檢查與匯入，其他使用者仍可查詢既有資料……"):
+                result, report = import_directory(folder, database)
+        except (OSError, ValueError) as exc:
+            st.error(f"匯入未執行：{exc}")
+            return
         _save_selection(database, set())
         st.success("匯入完成")
         columns = st.columns(4)
-        columns[0].metric("新增版本", report["new_versions"])
-        columns[1].metric("未變更、已跳過", report["skipped_files"])
-        columns[2].metric("匯入欄位值", report["fields"])
-        columns[3].metric("提醒", report["warnings"])
+        columns[0].metric("Recipe code 來源頁", report.get("cross_file_source_pages", 0))
+        columns[1].metric("Main 補充紀錄", report.get("standardized_runs", 0))
+        columns[2].metric("已確認關聯", report.get("cross_file_confirmed_links", 0))
+        columns[3].metric("待確認關聯", report.get("cross_file_review_links", 0))
+        technical = st.columns(4)
+        technical[0].metric("新增檔案版本", report["new_versions"])
+        technical[1].metric("未變更、已跳過", report["skipped_files"])
+        technical[2].metric("保留的欄位值", report["fields"])
+        technical[3].metric("資料提醒", report["warnings"])
+        if report.get("reprocessed_files"):
+            st.info(
+                f"已替 {report['reprocessed_files']} 份舊版 Main 快照建立新版目錄解析；"
+                "原始檔內容與版本沒有被改寫。"
+            )
         type_warnings = [issue for issue in result["issues"] if issue.get("type") == "type_mismatch"]
         if type_warnings:
             st.warning(
@@ -1250,7 +1673,7 @@ def _system_page(database: Path) -> None:
 def main() -> None:
     st.set_page_config(page_title="Recipe 實驗資料查詢", layout="wide")
     st.title("Recipe 實驗資料查詢")
-    st.caption("匯入標準 Excel、搜尋 main、點入明細分頁，再選 X/Y 交給分析軟體。")
+    st.caption("匯入各種版面的 Excel、先依 Recipe code 找原始資料；有可靠 run 關係時再選 X/Y 交給分析軟體。")
     with st.sidebar.expander("設定（通常不用改）"):
         database = Path(st.text_input("資料庫位置", "data/etch_data.db"))
     page = st.sidebar.radio(
@@ -1266,11 +1689,7 @@ def main() -> None:
         return
     _prepare_database(str(database.resolve()))
     if page == "搜尋實驗":
-        if _count(database, "standardized_runs"):
-            _standardized_search_page(database)
-        else:
-            st.info("這個資料庫尚無標準五分頁資料，先以舊格式搜尋顯示。")
-            _search_page(database)
+        _recipe_code_directory_page(database)
     else:
         _xy_export_page(database)
 

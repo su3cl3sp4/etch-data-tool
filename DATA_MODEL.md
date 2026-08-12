@@ -1,6 +1,18 @@
 # Data Model
 
-## 0.8 標準格式領域表與 X/Y 匯出
+## 0.9 Main 目錄、跨檔關聯與 X/Y 匯出
+
+同一份資料可以採「五種角色放在同一本活頁簿」，也可以拆成 Main 索引檔與以 Recipe code 命名的單頁明細檔。跨檔目錄使用以下關聯表：
+
+- `import_run_files`：記錄一次完整掃描當下實際存在的檔案與版本；重新配對只使用這個快照，避免已刪除或改名的舊檔繼續被當成目前資料。
+- `standardized_runs`：Main 的每個 Recipe code 建立一筆目錄 run；同一 Main 儲存格有多個明確分隔的 code 時，拆成可分別搜尋的目錄項目，並保存同一來源列。
+- `recipe_artifacts`：Recipe code 第一層來源索引；單頁檔內每個區塊保存 code、角色、來源分頁與儲存格。即使版面未知，仍以檔名 code 建立 `unknown` 來源頁，但不自動加入 X/Y。
+- `run_artifact_links`：Main run 與明細區塊的關聯，含比對方法、信心與 `confirmed / conflict` 狀態。
+- `run_artifact_link_history`：每次完整掃描重建目前關係前，封存上一批關係狀態、理由與所屬匯入批次，供稽核。
+
+Recipe code 比對只統一 Unicode 寬度、大小寫、空白與連字號字形；`A-1`、`A1`、`A_1` 不會被自動視為相同。唯一精確候選才會自動確認；同 code 有多個明細檔、檔名與格內 code 衝突，或一份 Data 無法唯一分配給多個 Main run 時會保持待確認，不會任選第一份。只有 `confirmed / approved` 關聯的數值才可進入 X/Y；其他 Excel 仍可按檔名、分頁與內容搜尋及查看原始快照。
+
+人類查詢 API `lookup_recipe_code()` 對 `recipe_artifacts.recipe_code_key` 及 `standardized_runs.recipe_code_key` 使用索引等值查詢；`suggest_recipe_codes()` 使用有硬上限的索引前綴範圍。Main 查詢結果只作補充，不是來源頁能否被找到的條件。
 
 標準格式會保留原有通用 raw/block 架構，另外建立可跨分頁分析的領域長表：
 

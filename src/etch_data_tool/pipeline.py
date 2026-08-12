@@ -9,7 +9,7 @@ from .config import load_yaml
 from .extract import extract_fields
 from .models import Block
 from .reader import file_hash, profile_sheet, read_workbook
-from .standardized import parse_standardized_workbook
+from .standardized import is_standardized_workbook, parse_standardized_workbook
 
 
 STANDARDIZED_SECTIONS = (
@@ -92,7 +92,13 @@ def inspect_directory(
         **{section: [] for section in STANDARDIZED_SECTIONS},
     }
     known = skip_hashes or set()
-    for path in sorted(input_dir.rglob("*.xlsx")):
+    paths = sorted(
+        {
+            *input_dir.rglob("*.xlsx"),
+            *input_dir.rglob("*.xlsm"),
+        }
+    )
+    for path in paths:
         digest = file_hash(path)
         file_record = {
             "file_name": path.name,
@@ -116,9 +122,13 @@ def inspect_directory(
         for section in STANDARDIZED_SECTIONS:
             result[section].extend(standardized[section])
         result["issues"].extend(standardized["issues"])
-        standardized_detected = bool(standardized["standardized_runs"]) and not any(
-            issue.get("type") == "standardized_ambiguous_detail_assignment"
-            for issue in standardized["issues"]
+        standardized_detected = (
+            is_standardized_workbook(sheets)
+            and bool(standardized["standardized_runs"])
+            and not any(
+                issue.get("type") == "standardized_ambiguous_detail_assignment"
+                for issue in standardized["issues"]
+            )
         )
         for sheet in sheets:
             relative_path = str(path.relative_to(input_dir))
