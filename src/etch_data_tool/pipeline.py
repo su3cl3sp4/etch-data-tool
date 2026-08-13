@@ -9,6 +9,11 @@ from .config import load_yaml
 from .extract import extract_fields
 from .models import Block
 from .reader import file_hash, profile_sheet, read_workbook
+from .cross_file import (
+    normalize_recipe_code,
+    recipe_code_from_filename,
+    source_folder_role,
+)
 from .standardized import is_standardized_workbook, parse_standardized_workbook
 
 
@@ -79,6 +84,7 @@ def inspect_directory(
     input_dir: Path,
     config_dir: Path | None = None,
     skip_hashes: set[str] | None = None,
+    skip_file_hashes: set[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Inspect workbooks, optionally avoiding unchanged workbook parsing."""
     result: dict[str, Any] = {
@@ -92,32 +98,50 @@ def inspect_directory(
         **{section: [] for section in STANDARDIZED_SECTIONS},
     }
     known = skip_hashes or set()
+    known_files = skip_file_hashes or set()
     paths = sorted(
         {
             *input_dir.rglob("*.xlsx"),
             *input_dir.rglob("*.xlsm"),
         }
     )
+    known_folder_codes: dict[str, str] = {}
+    for path in paths:
+        role = source_folder_role(str(path.relative_to(input_dir)), input_dir.name)
+        if role not in {"recipe", "data"}:
+            continue
+        filename_code = recipe_code_from_filename(path.name, role)
+        code_key = normalize_recipe_code(filename_code)
+        if code_key:
+            known_folder_codes.setdefault(code_key, filename_code)
     for path in paths:
         digest = file_hash(path)
+        relative_path = str(path.relative_to(input_dir))
+        folder_role = source_folder_role(relative_path, input_dir.name)
+        unchanged = (relative_path, digest) in known_files or (
+            not known_files and digest in known
+        )
         file_record = {
             "file_name": path.name,
-            "relative_path": str(path.relative_to(input_dir)),
+            "relative_path": relative_path,
+            "folder_role": folder_role,
             "sha256": digest,
             "size": path.stat().st_size,
-            "status": "unchanged" if digest in known else "pending",
+            "status": "unchanged" if unchanged else "pending",
         }
         result["files"].append(file_record)
-        if digest in known:
+        if unchanged:
             continue
         sheets, issues = read_workbook(path)
         file_record["status"] = "failed" if issues else "success"
         result["issues"].extend(issues)
         standardized = parse_standardized_workbook(
             path.name,
-            str(path.relative_to(input_dir)),
+            relative_path,
             sheets,
             config_dir,
+            folder_role=folder_role,
+            known_recipe_codes=known_folder_codes,
         )
         for section in STANDARDIZED_SECTIONS:
             result[section].extend(standardized[section])
@@ -131,8 +155,10 @@ def inspect_directory(
             )
         )
         for sheet in sheets:
-            relative_path = str(path.relative_to(input_dir))
             profile = profile_sheet(path.name, sheet)
+            role_snapshot_only = folder_role in {
+                "main", "recipe", "data", "tool_model", "log"
+            }
             if standardized_detected:
                 matrix = sheet["matrix"]
                 width = max((len(row) for row in matrix), default=0)
@@ -147,8 +173,12 @@ def inspect_directory(
                             1,
                             width,
                             matrix,
-                            "standardized_full_sheet_snapshot",
-                            f"standardized_{str(sheet['name']).lower().replace(' ', '_')}",
+                            (
+                                "standardized_full_sheet_snapshot"
+                            ),
+                            (
+                                f"standardized_{str(sheet['name']).lower().replace(' ', '_')}"
+                            ),
                             0.99,
                             classification_reason="validated standardized workbook signature",
                             merged_ranges=sheet["merged_ranges"],
@@ -157,6 +187,12 @@ def inspect_directory(
                     if matrix and width
                     else []
                 )
+            elif role_snapshot_only:
+                # Folder-role pages use one immutable worksheet value snapshot
+                # as their raw layer.  Duplicating the full matrix as a block
+                # and eagerly extracting every cell made large Recipe/Data
+                # imports slower without improving code-based browsing.
+                blocks = []
             else:
                 blocks = detect_blocks(
                     path.name,
@@ -169,6 +205,11 @@ def inspect_directory(
             profile.likely_block_count = len(blocks)
             profile_record = asdict(profile)
             profile_record["relative_path"] = relative_path
+            profile_record["folder_role"] = folder_role
+            # This immutable worksheet snapshot is the primary preservation
+            # layer.  Detection and field extraction may fail without making
+            # the page disappear from search or preview.
+            profile_record["snapshot_matrix"] = sheet["matrix"]
             result["sheets"].append(profile_record)
             block_records = []
             for block in blocks:
@@ -190,13 +231,13 @@ def inspect_directory(
                  "sheet_name": sheet["name"], **asdict(image)}
                 for image in sheet["images"]
             )
-            text = " ".join(
-                str(value)
-                for row in sheet["matrix"]
-                for value in row
-                if value not in (None, "")
-            )
-            if not standardized_detected:
+            if not standardized_detected and not role_snapshot_only:
+                text = " ".join(
+                    str(value)
+                    for row in sheet["matrix"]
+                    for value in row
+                    if value not in (None, "")
+                )
                 result["classifications"].append(
                     {
                         "file_name": path.name,

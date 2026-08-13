@@ -578,14 +578,17 @@ def test_streamlit_standardized_search_uses_three_step_navigation(tmp_path):
     assert not app.exception
     assert app.sidebar.radio[0].options == ["搜尋實驗", "選取與匯出", "匯入資料"]
     assert any(item.value == "搜尋實驗" for item in app.header)
-    next(
+    search_input = next(
         item for item in app.text_input if item.label == "搜尋 Recipe code 或 main 資訊"
-    ).set_value("FAKE-RCP-A").run()
+    )
+    search_input.set_value("FAKE-RCP-A")
+    next(item for item in app.button if item.label == "搜尋").click().run()
     assert not app.exception
-    assert any(item.value == "標準模板內容" for item in app.subheader)
-    detail_radios = [item for item in app.radio if item.label == "查看分頁"]
+    assert any(item.value == "Main 實驗目錄" for item in app.subheader)
+    assert any(item.value == "同一份 Excel 的其他分頁" for item in app.subheader)
+    detail_radios = [item for item in app.radio if item.label == "查看資料頁面"]
     assert len(detail_radios) == 1
-    assert detail_radios[0].options == ["main", "tool model", "tool RCP", "log", "data"]
+    assert detail_radios[0].options == ["機台規格", "Recipe", "Log", "Data / TEM"]
 
 
 def test_streamlit_xy_selection_page_loads_only_numeric_x_y_choices(tmp_path):

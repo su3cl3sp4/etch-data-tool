@@ -1,22 +1,49 @@
 # Etch Data Tool — Synthetic-first Offline Excel ETL
 
-本機離線工具，用來匯入、搜尋與匯出研發 Excel。第一層目錄是 `Recipe code`，不要求資料先符合標準格式，也不要求一定存在 Main。以 code 命名的單頁 Excel、未知版面及標準五角色活頁簿都能保留；`main`、`tool model`、`tool RCP`、`log`、`data` 只在能安全辨識時提供額外關係與 X/Y 分析。專案不含真實公司資料，內附資料全部標示為 `SYNTHETIC TEST DATA — NOT REAL PROCESS DATA`。FTV、VB 等文字僅用於測試可設定分類器，不代表任何真實欄位或參數。
+本機離線工具，用來匯入、搜尋與匯出研發 Excel。0.10 採用「資料夾角色＋Recipe code 目錄」：工程師把一頁式 Main、Recipe 與 Data Excel 分別放入資料夾，系統先保存匯入當下的工作表儲存格值快照與來源位置，再做可追溯的 code 探索。Excel 格式不是匯入門檻；解析不出的頁面與文字誤填值仍會保留，但系統不宣稱每種版面都能自動理解。公式、圖片、合併版面與樣式仍以未被程式修改的原始 Excel 為準。專案不含真實公司資料，內附資料全部標示為 `SYNTHETIC TEST DATA — NOT REAL PROCESS DATA`。FTV、VB 等文字僅用於測試可設定分類器，不代表任何真實欄位或參數。
 
-目前版本為 `0.9.0`。一般工程師先閱讀 [`docs/SIMPLIFIED_ENGINEER_WORKFLOW.md`](docs/SIMPLIFIED_ENGINEER_WORKFLOW.md)；標準格式、欄位意義與分析限制請閱讀 [`docs/STANDARDIZED_RECIPE_ANALYSIS.md`](docs/STANDARDIZED_RECIPE_ANALYSIS.md)；跨檔配對與狀態定義請閱讀 [`docs/CROSS_FILE_LINKING_MODEL.md`](docs/CROSS_FILE_LINKING_MODEL.md)。
+目前版本為 `0.10.0`。一般工程師先閱讀 [`docs/SIMPLIFIED_ENGINEER_WORKFLOW.md`](docs/SIMPLIFIED_ENGINEER_WORKFLOW.md)；既有標準格式與分析限制請閱讀 [`docs/STANDARDIZED_RECIPE_ANALYSIS.md`](docs/STANDARDIZED_RECIPE_ANALYSIS.md)；資料夾角色、候選搜尋與跨檔連結規則請閱讀 [`docs/CROSS_FILE_LINKING_MODEL.md`](docs/CROSS_FILE_LINKING_MODEL.md)。
 
-## 0.9 Recipe code 目錄與跨檔查詢
+## 0.10 Main／Recipe／Data 資料夾工作流
 
-0.9.0 的主介面只保留三個頁面：
+0.10.0 的主介面保留三個日常頁面：
 
-- **搜尋實驗**：輸入完整 Recipe code，以索引直接找到所有同 code 的來源檔與分頁；Main 若存在才補充實驗、站點與機台資訊。
+- **搜尋實驗**：輸入完整或部分 Recipe code，從有限候選選定 code，再查看 Main 目錄及同 code 的 Recipe／Data 原始頁面。
 - **選取與匯出**：勾選實驗，再指定數值 Recipe 參數為 X、TEM／量測結果為 Y。
-- **匯入資料**：選擇包含 Main 索引、code 單頁明細及其他 Excel 的資料夾並匯入；內容未改變的檔案會自動跳過。
+- **匯入資料**：選擇共同根目錄，匯入 `Main/`、`Recipe/`、`Data/` 與選用資料夾；同一路徑且內容未變的檔案會跳過。
 
-每份非 Main 工作表都可以用檔名 stem 建立 code 目錄項目，即使版面完全未知也仍可精確查詢及查看原始網格。完整 code 查詢使用索引等值比對，`RCP-1` 不會誤中 `RCP-10`；只記得開頭時可要求少量、有上限的前綴候選。Main 是可選的補充目錄；系統只把唯一且規則明確的候選標示為「已連結」，同 code 有多個來源或證據不足時保留全部並標示「待確認」。
+建議的公司內資料夾如下；`Tool Model/`、`Log/` 與其他資料夾都是選用，缺少它們不會阻止匯入：
 
-搜尋結果先顯示 code 的所有來源檔與分頁，再於存在 Main 時顯示人類可讀的實驗補充資訊。Hash、資料庫 ID、版本鍵與其他技術欄位不會出現在主要介面。沒有 Main 仍能查詢、預覽及開啟來源；目前只有可唯一定位至 run 的「已連結」Recipe 與量測資料能進入 X/Y，避免把大量重複 code 的資料錯接到同一實驗。
+```text
+internal_input/
+├─ Main/          一頁式實驗目錄；每份 Excel 的欄列格式可以不同
+├─ Recipe/        一個 code 一份一頁式 Excel，建議檔名為 <Recipe code>.xlsx
+├─ Data/          一個 code 一份一頁式 Excel，建議檔名為 <Recipe code>.xlsx
+├─ Tool Model/    選用
+├─ Log/           選用
+└─ Other/         仍會匯入並可搜尋，但不會被強行分類
+```
+
+Main 資料夾中的活頁簿不要求固定分頁名稱、固定表頭列或完整欄位。系統會嘗試從表格欄、水平 `Recipe Code | 值`、同格 `Recipe Code: 值` 及明確的多 code 儲存格建立稀疏目錄；找不到 code 時仍保存整張工作表並提出警告。Recipe／Data 以資料夾角色和 code 檔名建立來源頁，內部 Recipe step、TEM 表格或長文字可以維持原樣，不必先整併成統一寬表。
+
+目前直接掃描 `.xlsx` 與 `.xlsm`。舊 `.xls` 或獨立 `.csv` 請先在公司核准工具中另存為 `.xlsx`；介面不會假裝已匯入目前未支援的副檔名。
+
+候選搜尋忽略英文字母大小寫、空白與常見連字號／底線／句點差異，並支援部分 code，例如 `FX ALPHA` 或 `fxalpha` 可列出 `FX-ALPHA-01` 候選。這只是方便工程師找到候選；使用者選定完整 code 後，Main、Recipe 與 Data 的正式連結仍採保守精確鍵，不會用模糊相似度自動配對。`RCP-1` 不會被當成 `RCP-10`。同一 code 若有兩份同角色 Recipe 或 Data，全部保留並要求人工確認；一份 Recipe 加一份 Data 則是正常的兩種來源角色。
+
+搜尋結果顯示 Main 目錄列及同 code 的 Recipe／Data 原始頁面。Hash、資料庫 ID、版本鍵與其他技術欄位不會出現在主要介面。沒有 Main 仍能依 Recipe／Data 檔名查詢、預覽及開啟來源；只有可安全歸屬到 run 的數值才會進入 X/Y，避免把重複 code 的資料錯接到同一實驗。
+
+每張工作表另存完整的儲存格值矩陣 `snapshot_json`，因此標題、孤立儲存格、無法分類的區域及文字錯值不會只因解析失敗而消失。此快照不是原始活頁簿的二進位封存，不含可還原的圖片本體、樣式或完整公式／連結資訊；這些內容仍從原始 Excel 查看。內容相同但位於不同路徑的檔案仍視為不同來源保存；只有「同一路徑＋同一內容」才屬於未變更版本。來源 Excel 永遠不會被程式改寫。
 
 X 的身分是 `Recipe step + 標準參數名稱 + 單位`，避免不同步驟或不同單位被誤合併。Y 是 `data` 分頁中的 TEM／量測數值；同一 run 有多個量測點時，寬表預設取中位數，但原始點完整保留。系統不補缺值，也不把觀察到的關聯解讀成因果。
+
+要先驗證新的資料夾流程，可直接使用專案內完全虛構的 `demo_input/`：
+
+```powershell
+python -m etch_data_tool import .\demo_input --database .\data\demo_folder_workflow.db
+python -m streamlit run src\etch_data_tool\app.py --server.address 127.0.0.1
+```
+
+在介面輸入 `DEMO`、`demorcp` 或 `RCP-01`，即可看到 Main 目錄與同 code 的 Recipe／Data 儲存格值預覽。
 
 範例資料完全虛構，可用以下指令產生 9 份同機台、多 Recipe 的五分頁測試檔：
 
@@ -42,7 +69,7 @@ pip install -e ".[dev]"
 python -m etch_data_tool generate-samples --output .\sample_data
 python -m pytest
 python -m ruff check src\etch_data_tool tests_v2
-python -m mypy src\etch_data_tool
+python -m mypy --no-site-packages src\etch_data_tool
 python -m etch_data_tool inspect .\sample_data --output .\output\inspect
 python -m etch_data_tool import .\sample_data --database .\data\etch_data.db --output .\output\import
 python -m etch_data_tool report --database .\data\etch_data.db
@@ -52,11 +79,11 @@ python -m streamlit run src\etch_data_tool\app.py --server.address 127.0.0.1
 
 ## 搜尋、來源連結與版本同步
 
-「搜尋實驗」以完整 Recipe code 為主要入口，直接查索引，不先掃描全部欄位，也不要求 Main。若只記得 code 開頭，可在候選區輸入足夠明確的前綴；系統最多回傳少量候選，不載入數百萬筆選單。找不到完整 code 時，才使用一般關鍵字搜尋檔名、分頁或內容。
+「搜尋實驗」只有一個主要輸入框與一個搜尋按鈕。輸入完整或部分 Recipe code 後，系統會回傳有上限的候選，不會把數百萬筆 code 全部載入下拉選單，也不會在每次鍵盤輸入時重跑查詢。候選搜尋可容忍大小寫、空白與常見分隔符差異；三字元以上的中段片段會使用可用時的本機 trigram 索引。選定候選後才使用保守精確鍵取得 Main、Recipe 與 Data，搜尋寬鬆度不會轉變成模糊自動連結。若完全不知道 code，可使用一般關鍵字搜尋檔名、分頁或原始內容。
 
-選定一筆實驗後，畫面以接近標準模板的順序顯示 `main`，再列出實際存在的相關資料。合併式活頁簿通常是 `main`、`tool model`、`tool RCP`、`log`、`data` 五種分頁；拆分式單頁檔可能把同頁 Recipe 與 Data 顯示為一個相關來源。每筆資料都可查看資料庫快照；在 Windows 上按「在 Excel 開啟」可回到真正擁有該資料的來源活頁簿、工作表與儲存格。
+選定 code 後，畫面先顯示 Main 中找到的實驗目錄列，再依 `Recipe`、`Data`、`Tool Model`、`Log` 或其他角色列出實際來源。每筆資料都可查看資料庫中的工作表儲存格值快照；在 Windows 上按「在原始 Excel 開啟這個位置」可回到真正擁有完整圖片、公式與版面的活頁簿、工作表及儲存格。Main 與 Recipe／Data 不必具有相同格式，也不必位於同一活頁簿。
 
-非標準檔案仍可使用保底搜尋查看命中值與原始位置，但保底結果只表示「這份檔案含有關鍵字」，不表示它已經和某個 Main run 建立關係，也不會直接成為 X/Y。
+非標準檔案仍可使用保底搜尋查看原始位置，但命中只表示「這份檔案含有關鍵字」，不表示它已和某個 Main run 建立關係，也不會直接成為 X/Y。系統會保存無法解析的版面，不保證自動辨識其中每個欄位或實驗語意。
 
 畫面固定讀取資料庫中的匯入版本，不會偷偷改讀磁碟上較新的 Excel。來源 Excel 被修改後，系統會提示不同步並停用來源開啟按鈕；回到「匯入資料」重新匯入後，搜尋與預覽才會切換到新版本。
 
@@ -84,26 +111,26 @@ Remove-Item -Force .\data\*.db -ErrorAction SilentlyContinue
 
 ## 公司內正式導入
 
-1. 在公司內部建立一個不納入 Git 的資料夾，例如 `internal_input`。
-2. 先備份來源，放入少量已獲授權的 Main 索引檔、以 code 命名的單頁明細檔，以及需要保底搜尋的其他 `.xlsx`。
+1. 在公司內部建立一個不納入 Git 的共同根目錄，例如 `internal_input`，並在其中建立 `Main`、`Recipe`、`Data`；需要時再建立 `Tool Model`、`Log` 或其他資料夾。
+2. 先備份來源，把一頁式 Main 放入 `Main/`，把一個 code 一份的 Recipe／Data Excel 分別放入 `Recipe/`、`Data/`。Main 格式可以不同；Recipe／Data 建議直接以完整 code 命名。
 3. 執行 `run_analysis.bat`，從「匯入資料」匯入該資料夾。
-4. 到「搜尋實驗」抽查 Recipe code、`main` 欄位、相關資料狀態與跨檔來源位置。
-5. 先處理「待確認」或「未找到」的檔名／code 問題，再勾選少量已連結 run，在「選取與匯出」核對 X/Y、單位、缺值與原始長表。
+4. 到「搜尋實驗」用完整或部分 code 找候選，選定後抽查 Main 原始列、Recipe／Data 檔名、儲存格值預覽與來源位置；圖片及版面請開啟原始 Excel 核對。
+5. 同一 code 若出現多份同角色檔案，先人工核對；不要因候選字串相似就讓它進入 X/Y。再勾選少量可安全歸屬的 run，核對 X/Y、單位、缺值與原始長表。
 6. 只有同義欄位或單位規則需要調整時，才由維護者在公司內修改設定檔並重新匯入。
 7. 不要把真實輸入、SQLite、分析 ZIP 或 output 提交到 Git。
 
-### 從 0.8 升級到 0.9
+### 從 0.9 升級到 0.10
 
-既有資料庫可繼續使用。若 0.8 已保存 Main-only 的原始快照但當時沒有建立目錄 run，0.9 在下一次匯入相同資料夾時會自動重建 Main 解析，不需要先修改 Excel 來繞過 Hash。第一次驗證仍建議保留舊資料庫備份，先以少量 Main 索引與 code 單頁檔確認跨檔來源連結及 X/Y 匯出結果。
+既有資料庫會以相容遷移補上資料夾角色、工作表儲存格值快照與搜尋用 code key，並把舊版「全資料庫 Hash 唯一」調整為「同一來源路徑內版本唯一」。因此內容相同、但位於不同路徑的檔案不再互相排除。第一次啟動前仍建議備份 SQLite；接著以同一輸入根目錄重新匯入，讓舊來源取得快照與資料夾角色。既有資料庫會綁定原本的匯入根目錄；若要改成另一個共同上層，請建立新的 SQLite 資料庫再匯入，避免同名相對路徑被誤合併。若既有檔案沒有放在 `Main/Recipe/Data` 子資料夾，仍可沿用舊偵測，但新資料建議按 0.10 資料夾工作流整理。
 
 程式不呼叫外部 API、不做 OCR、不分析 TEM 圖片內容，也不修改來源 Excel。圖片只保留工作表、數量、錨點、大小及格式。
 
 ## 給一般工程師的最短流程
 
 1. 執行 `run_analysis.bat`。
-2. 到「匯入資料」，貼上 Excel 資料夾路徑並按「開始匯入」。
-3. 到「搜尋實驗」，輸入完整 Recipe code；若不記得完整 code，再用有上限的前綴候選或一般關鍵字。
-4. 先查看所有同 code 的來源頁；Main 若存在才顯示實驗、樣品與機台補充資訊，並可把可靠 run 加入 X/Y 清單。
+2. 到「匯入資料」，貼上含 `Main/Recipe/Data` 的共同根目錄並按「更新資料庫」。
+3. 到「搜尋實驗」，輸入完整或部分 Recipe code，從有上限的候選中選定完整 code。
+4. 查看 Main 實驗目錄列及同 code 的 Recipe／Data 完整原始頁面；同角色有多份來源時先人工核對。
 5. 到「選取與匯出」，選擇 X Recipe 參數與 Y TEM／量測結果。
 6. 按「建立預覽與下載」，核對一 run 一列的資料與原始點，再下載 `selected_experiment_xy_package.zip` 交給公司內部分析軟體。
 7. 發現資料錯誤時回到來源 Excel 修正，再重新匯入。
@@ -112,7 +139,7 @@ ZIP 內含 `ml_xy_wide.csv`、`selected_raw_long.csv`、`variable_dictionary.csv
 
 ## 資料品質原則
 
-來源值永遠先保留。若標準欄位預期為數字但 Excel 輸入文字，系統仍會匯入原始文字，並建立警告供日後確認；不拒絕整份檔案、不猜測修正、不竄改來源 Excel。無法辨識角色或無法連到 Main 的檔案也會保留為「其他可搜尋資料」，而不是匯入失敗。
+來源值永遠先保留。若應為數字的欄位誤填文字，系統仍保存匯入時的文字值與來源位置，能明確判斷時才建立警告供日後確認；不拒絕整份檔案、不猜測修正、不竄改來源 Excel。格式或角色無法辨識、Main 沒找到 code、或無法建立關係的檔案也會保留儲存格值快照並可回到原始 Excel，而不是匯入失敗。
 
 ## 小團隊多人使用
 

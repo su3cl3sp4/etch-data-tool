@@ -11,7 +11,7 @@ from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
 
-from .database import connect_database, initialize_database
+from .database import connect_database
 from .reader import file_hash
 
 
@@ -138,15 +138,14 @@ def database_sheet_window(
     maximum_columns: int = 24,
 ) -> SourceWindow:
     """Rebuild a worksheet-oriented preview only from the immutable imported snapshot."""
-    initialize_database(database)
     sql = """
-    SELECT db.start_row,db.end_row,db.start_column,db.end_column,db.data_json
-    FROM detected_blocks db
-    JOIN sheets sh ON sh.id=db.sheet_id
+    SELECT sh.snapshot_json,db.start_row,db.end_row,db.start_column,db.end_column,db.data_json
+    FROM sheets sh
+    LEFT JOIN detected_blocks db ON db.sheet_id=sh.id
     JOIN workbook_versions wv ON wv.id=sh.workbook_version_id
     JOIN source_files sf ON sf.id=wv.source_file_id
     WHERE sf.relative_path=? AND wv.version_number=? AND sh.sheet_name=?
-    ORDER BY db.start_row,db.start_column
+    ORDER BY COALESCE(db.start_row,1),COALESCE(db.start_column,1)
     """
     with connect_database(database, readonly=True) as connection:
         blocks = connection.execute(
@@ -156,17 +155,32 @@ def database_sheet_window(
         raise KeyError(f"資料庫中找不到工作表快照：{relative_path} / {sheet_name}")
 
     cells: dict[tuple[int, int], Any] = {}
-    min_row = min(int(block[0]) for block in blocks)
-    max_row = max(int(block[1]) for block in blocks)
-    min_column = min(int(block[2]) for block in blocks)
-    max_column = max(int(block[3]) for block in blocks)
-    for start_row, _end_row, start_column, _end_column, data_json in blocks:
-        matrix = json.loads(data_json or "[]")
-        if isinstance(matrix, dict):
-            matrix = matrix.get("matrix", [])
-        for row_offset, row in enumerate(matrix):
-            for column_offset, value in enumerate(row):
-                cells[(int(start_row) + row_offset, int(start_column) + column_offset)] = value
+    snapshot_matrix: list[list[Any]] | None = None
+    snapshot = json.loads(blocks[0][0] or "null")
+    if isinstance(snapshot, list):
+        snapshot_matrix = [row if isinstance(row, list) else [row] for row in snapshot]
+        min_row = 1
+        max_row = max(1, len(snapshot_matrix))
+        min_column = 1
+        max_column = max(
+            1,
+            max((len(row) for row in snapshot_matrix), default=0),
+        )
+    else:
+        legacy_blocks = [block for block in blocks if block[1] is not None]
+        if not legacy_blocks:
+            raise KeyError(f"資料庫中找不到工作表快照：{relative_path} / {sheet_name}")
+        min_row = min(int(block[1]) for block in legacy_blocks)
+        max_row = max(int(block[2]) for block in legacy_blocks)
+        min_column = min(int(block[3]) for block in legacy_blocks)
+        max_column = max(int(block[4]) for block in legacy_blocks)
+        for _snapshot, start_row, _end_row, start_column, _end_column, data_json in legacy_blocks:
+            matrix = json.loads(data_json or "[]")
+            if isinstance(matrix, dict):
+                matrix = matrix.get("matrix", [])
+            for row_offset, row in enumerate(matrix):
+                for column_offset, value in enumerate(row):
+                    cells[(int(start_row) + row_offset, int(start_column) + column_offset)] = value
 
     parsed_focus = [
         coordinate_to_tuple(str(coordinate))
@@ -180,16 +194,26 @@ def database_sheet_window(
         min_column, max_column, focus_columns, maximum_columns, radius=4
     )
     data: list[list[Any]] = []
-    for row in rows:
-        if not isinstance(row, int):
+    for axis_row in rows:
+        if not isinstance(axis_row, int):
             data.append(["" if isinstance(column, int) else "…" for column in columns])
             continue
-        data.append(
-            [
-                cells.get((row, column), "") if isinstance(column, int) else "…"
-                for column in columns
-            ]
-        )
+        output_row: list[Any] = []
+        for column in columns:
+            if not isinstance(column, int):
+                output_row.append("…")
+            elif snapshot_matrix is not None:
+                row_index = axis_row - 1
+                column_index = column - 1
+                output_row.append(
+                    snapshot_matrix[row_index][column_index]
+                    if 0 <= row_index < len(snapshot_matrix)
+                    and 0 <= column_index < len(snapshot_matrix[row_index])
+                    else ""
+                )
+            else:
+                output_row.append(cells.get((axis_row, column), ""))
+        data.append(output_row)
     frame = pd.DataFrame(
         data,
         index=rows,

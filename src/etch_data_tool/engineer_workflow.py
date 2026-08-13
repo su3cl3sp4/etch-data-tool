@@ -10,8 +10,10 @@ import re
 import sqlite3
 
 import pandas as pd
+from openpyxl.utils import get_column_letter
 
 from .database import connect_database
+from .recipe_directory import lookup_recipe_code
 
 
 LATEST_VERSION = """
@@ -73,7 +75,8 @@ def _run_select() -> str:
            sr.recipe_purpose, sr.por_start, sr.por_end, sr.tool_brand, sr.tool_model,
            sr.tool_version, sr.process_start_time, sr.process_end_time, sr.tool_id,
            sr.chamber, sr.source_sheet, sr.source_row, sr.source_cell,
-           sf.file_name, sf.relative_path, ir.input_path, wv.sha256 AS _sha256
+           sf.file_name, sf.relative_path, sf.folder_role, ir.input_path,
+           wv.version_number, wv.sha256 AS _sha256
     FROM standardized_runs sr
     JOIN workbook_versions wv ON wv.id=sr.workbook_version_id
     JOIN source_files sf ON sf.id=wv.source_file_id
@@ -181,21 +184,23 @@ def _source_search_where(text: str) -> tuple[list[str], list[Any]]:
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/\-]*", token):
             pattern = rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])"
             clauses.append(
-                f"({source_text} REGEXP ? OR EXISTS ("
+                f"({source_text} REGEXP ? OR COALESCE(sh.snapshot_json,'') REGEXP ? OR EXISTS ("
                 "SELECT 1 FROM detected_blocks db2 "
                 "JOIN extracted_fields ef2 ON ef2.block_id=db2.id "
                 f"WHERE db2.sheet_id=sh.id AND ({field_text}) REGEXP ?))"
             )
+            values.extend([pattern, pattern, pattern])
         else:
             pattern = _like_value(token)
             clauses.append(
-                f"({source_text} LIKE LOWER(?) ESCAPE '\\' OR EXISTS ("
+                f"({source_text} LIKE LOWER(?) ESCAPE '\\' OR "
+                "LOWER(COALESCE(sh.snapshot_json,'')) LIKE LOWER(?) ESCAPE '\\' OR EXISTS ("
                 "SELECT 1 FROM detected_blocks db2 "
                 "JOIN extracted_fields ef2 ON ef2.block_id=db2.id "
                 f"WHERE db2.sheet_id=sh.id AND LOWER({field_text}) "
                 "LIKE LOWER(?) ESCAPE '\\'))"
             )
-        values.extend([pattern, pattern])
+            values.extend([pattern, pattern, pattern])
     return clauses, values
 
 
@@ -497,6 +502,7 @@ def detail_source_location(detail: dict[str, Any], tab: str) -> dict[str, Any] |
         "source_path": str(run.get("_source_path") or ""),
         "sha256": str(run.get("_sha256") or ""),
         "relative_path": str(run.get("relative_path") or ""),
+        "version_number": int(run.get("version_number") or 1),
     }
     if tab == "main":
         return {
@@ -1251,6 +1257,662 @@ def xy_export_zip(package: dict[str, Any]) -> bytes:
         "selected_raw_long.csv：所有被選取的 X/Y 原始列，含原始值與 Excel 來源位置。\n"
         "variable_dictionary.csv：匯出欄位、X/Y 身分、單位、來源分頁與聚合方式。\n"
         "本匯出用於後續分析；資料關聯不代表因果。\n"
+    )
+    warnings = [str(value) for value in package.get("warnings", []) if value]
+    if warnings:
+        readme += "\n本次匯出提醒：\n" + "\n".join(f"- {value}" for value in warnings) + "\n"
+    with ZipFile(stream, "w", ZIP_DEFLATED) as archive:
+        archive.writestr("ml_xy_wide.csv", _csv_bytes(package.get("wide", [])))
+        archive.writestr("selected_raw_long.csv", _csv_bytes(package.get("raw_long", [])))
+        archive.writestr(
+            "variable_dictionary.csv",
+            _csv_bytes(package.get("dictionary", [])),
+        )
+        archive.writestr("README.txt", readme.encode("utf-8-sig"))
+    return stream.getvalue()
+
+
+# Folder-role Recipe/Data workbooks deliberately keep their original one-sheet
+# layout.  These identifiers describe row/column context and must never become
+# candidate model features merely because they contain numbers.
+_CODE_IDENTITY_LABELS = {
+    "code",
+    "id",
+    "index",
+    "no",
+    "number",
+    "recipe",
+    "recipecode",
+    "recipeid",
+    "rcp",
+    "rcpcode",
+    "sample",
+    "sampleid",
+    "site",
+    "siteid",
+    "point",
+    "pointid",
+    "location",
+    "step",
+    "stepid",
+    "stepno",
+    "stepnumber",
+    "sequence",
+    "sequenceno",
+    "row",
+    "column",
+    "lot",
+    "lotid",
+    "wafer",
+    "waferid",
+    "die",
+    "dieid",
+    "runid",
+    "experimentid",
+    "timeindex",
+    "imageno",
+    "樣品",
+    "樣品編號",
+    "位置",
+    "站點",
+    "序號",
+    "編號",
+    "步驟",
+    "步驟編號",
+    "配方",
+    "配方編號",
+}
+_CODE_TABLE_AXES = {
+    "step",
+    "stepno",
+    "stepnumber",
+    "phase",
+    "stage",
+    "sample",
+    "sampleid",
+    "site",
+    "index",
+    "parameter",
+    "parametername",
+    "variable",
+    "variablename",
+    "metric",
+    "measurement",
+    "步驟",
+    "樣品",
+    "位置",
+    "參數",
+    "變數",
+    "量測",
+}
+_CODE_PARAMETER_AXES = {
+    "parameter",
+    "parametername",
+    "variable",
+    "variablename",
+    "metric",
+    "measurement",
+    "參數",
+    "變數",
+    "量測",
+}
+_CODE_VALUE_AXES = {
+    "value",
+    "setting",
+    "setpoint",
+    "recipevalue",
+    "parametervalue",
+    "數值",
+    "設定值",
+}
+_CODE_UNIT_SUFFIX = re.compile(r"\s*[\(\[]\s*([^\)\]]+?)\s*[\)\]]\s*$")
+
+
+def _code_label_key(value: Any) -> str:
+    """Return a compact comparison key for a human worksheet label."""
+    return re.sub(r"[\W_]+", "", str(value or "").strip(), flags=re.UNICODE).casefold()
+
+
+def _code_header_parts(value: Any) -> tuple[str, str, str]:
+    """Split one worksheet header into raw label, normalized name and unit."""
+    raw = str(value or "").strip()
+    match = _CODE_UNIT_SUFFIX.search(raw)
+    unit = match.group(1).strip() if match else ""
+    name = raw[: match.start()].strip() if match else raw
+    return raw, _slug(name, "variable").casefold(), unit
+
+
+def _code_is_identifier(value: Any) -> bool:
+    return _code_label_key(_code_header_parts(value)[1]) in _CODE_IDENTITY_LABELS
+
+
+def _code_nonempty(row: list[Any]) -> list[tuple[int, Any]]:
+    return [(index, value) for index, value in enumerate(row) if value not in (None, "")]
+
+
+def _code_table_header(matrix: list[list[Any]], row_index: int) -> bool:
+    """Detect a likely table header without requiring any fixed workbook template."""
+    row = matrix[row_index]
+    populated = _code_nonempty(row)
+    if len(populated) < 2:
+        return False
+    string_headers = [value for _column, value in populated if isinstance(value, str)]
+    if len(string_headers) < 2:
+        return False
+    header_keys = [_code_label_key(value) for _column, value in populated]
+    non_identity = sum(key not in _CODE_IDENTITY_LABELS for key in header_keys)
+    if not any(key in _CODE_TABLE_AXES for key in header_keys) and non_identity < 2:
+        return False
+
+    for candidate in matrix[row_index + 1 : row_index + 13]:
+        if not _code_nonempty(candidate):
+            break
+        for column, value in enumerate(candidate):
+            if column >= len(row) or row[column] in (None, ""):
+                continue
+            if _code_is_identifier(row[column]):
+                continue
+            if _numeric_value(value) is not None:
+                return True
+    return False
+
+
+def _code_feature_point(
+    *,
+    role: str,
+    recipe_code: str,
+    raw_name: Any,
+    raw_value: Any,
+    step_name: Any,
+    row_label: Any,
+    relative_path: str,
+    sheet_name: str,
+    row_number: int,
+    column_number: int,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if raw_name in (None, "") or raw_value in (None, "") or _code_is_identifier(raw_name):
+        return None
+    raw_header, normalized_name, unit = _code_header_parts(raw_name)
+    if not normalized_name or _code_label_key(normalized_name) in _CODE_VALUE_AXES:
+        return None
+    step = str(step_name or "").strip() if role == "X" else ""
+    key = _encode_key(
+        f"CODE_{role}",
+        _slug(step, "").casefold() if step else "",
+        normalized_name,
+        unit.casefold(),
+    )
+    return {
+        "role": role,
+        "recipe_code": recipe_code,
+        "key": key,
+        "normalized_name": normalized_name,
+        "original_variable": raw_header,
+        "step_name": step,
+        "row_label": "" if row_label in (None, "") else str(row_label),
+        "context": dict(context or {}),
+        "raw_value": raw_value,
+        "numeric_value": _numeric_value(raw_value),
+        "unit": unit,
+        "source_file": relative_path,
+        "source_sheet": sheet_name,
+        "source_cell": f"{get_column_letter(column_number)}{row_number}",
+    }
+
+
+def _code_snapshot_points(
+    matrix: list[list[Any]],
+    *,
+    role: str,
+    recipe_code: str,
+    relative_path: str,
+    sheet_name: str,
+) -> list[dict[str, Any]]:
+    """Extract permissive feature candidates from one immutable sheet snapshot.
+
+    Both ordinary header tables and vertical key/value sheets are supported.
+    Text values are retained here; the public catalog later exposes only
+    variables having at least one numeric point.
+    """
+    rows = [row if isinstance(row, list) else [row] for row in matrix]
+    regions: list[tuple[int, int]] = []
+    scan_index = 0
+    while scan_index < len(rows):
+        if not _code_table_header(rows, scan_index):
+            scan_index += 1
+            continue
+        end_index = len(rows)
+        for candidate_index in range(scan_index + 1, len(rows)):
+            if not _code_nonempty(rows[candidate_index]):
+                end_index = candidate_index
+                break
+        regions.append((scan_index, end_index))
+        scan_index = max(scan_index + 1, end_index + 1)
+    consumed: set[int] = set()
+    points: list[dict[str, Any]] = []
+
+    for header_index, end_index in regions:
+        if end_index <= header_index + 1:
+            continue
+        header = rows[header_index]
+        data_rows = rows[header_index + 1 : end_index]
+        consumed.update(range(header_index, end_index))
+        first_key = _code_label_key(header[0] if header else "")
+        second_key = _code_label_key(header[1] if len(header) > 1 else "")
+
+        # ``Parameter | Value`` is a key/value list with an explicit header.
+        if first_key in _CODE_PARAMETER_AXES and second_key in _CODE_VALUE_AXES:
+            for offset, data_row in enumerate(data_rows, header_index + 2):
+                if len(data_row) < 2:
+                    continue
+                point = _code_feature_point(
+                    role=role,
+                    recipe_code=recipe_code,
+                    raw_name=data_row[0],
+                    raw_value=data_row[1],
+                    step_name="",
+                    row_label=data_row[0],
+                    relative_path=relative_path,
+                    sheet_name=sheet_name,
+                    row_number=offset,
+                    column_number=2,
+                )
+                if point is not None:
+                    points.append(point)
+            continue
+
+        # Data commonly puts sample IDs across the top and metric names down
+        # the first column.  Recipe sheets sometimes use the same shape for
+        # step names across columns.
+        transposed = first_key in _CODE_PARAMETER_AXES or (
+            (not header or header[0] in (None, "")) and len(_code_nonempty(header)) >= 2
+        )
+        if transposed:
+            for row_offset, data_row in enumerate(data_rows, header_index + 2):
+                raw_name = data_row[0] if data_row else None
+                for column_index in range(1, min(len(header), len(data_row))):
+                    point = _code_feature_point(
+                        role=role,
+                        recipe_code=recipe_code,
+                        raw_name=raw_name,
+                        raw_value=data_row[column_index],
+                        step_name=header[column_index] if role == "X" else "",
+                        row_label=header[column_index],
+                        relative_path=relative_path,
+                        sheet_name=sheet_name,
+                        row_number=row_offset,
+                        column_number=column_index + 1,
+                        context={"column_label": header[column_index]},
+                    )
+                    if point is not None:
+                        points.append(point)
+            continue
+
+        step_column = next(
+            (
+                column
+                for column, value in enumerate(header)
+                if _code_label_key(value) in {"step", "stepno", "stepnumber", "phase", "步驟"}
+            ),
+            None,
+        )
+        for row_offset, data_row in enumerate(data_rows, header_index + 2):
+            step_name = (
+                data_row[step_column]
+                if role == "X" and step_column is not None and step_column < len(data_row)
+                else ""
+            )
+            row_label = data_row[0] if data_row else ""
+            context = {
+                str(raw_name): data_row[column_index]
+                for column_index, raw_name in enumerate(header)
+                if column_index < len(data_row)
+                and raw_name not in (None, "")
+                and _code_is_identifier(raw_name)
+            }
+            for column_index, raw_name in enumerate(header):
+                if column_index >= len(data_row):
+                    continue
+                point = _code_feature_point(
+                    role=role,
+                    recipe_code=recipe_code,
+                    raw_name=raw_name,
+                    raw_value=data_row[column_index],
+                    step_name=step_name,
+                    row_label=row_label,
+                    relative_path=relative_path,
+                    sheet_name=sheet_name,
+                    row_number=row_offset,
+                    column_number=column_index + 1,
+                    context=context,
+                )
+                if point is not None:
+                    points.append(point)
+
+    # Remaining two-cell records are interpreted as vertical key/value pairs.
+    for row_index, row in enumerate(rows, 1):
+        if row_index - 1 in consumed:
+            continue
+        populated = _code_nonempty(row)
+        if len(populated) != 2:
+            continue
+        (name_column, raw_name), (value_column, raw_value) = populated
+        if not isinstance(raw_name, str):
+            continue
+        point = _code_feature_point(
+            role=role,
+            recipe_code=recipe_code,
+            raw_name=raw_name,
+            raw_value=raw_value,
+            step_name="",
+            row_label=raw_name,
+            relative_path=relative_path,
+            sheet_name=sheet_name,
+            row_number=row_index,
+            column_number=value_column + 1,
+        )
+        if point is not None:
+            points.append(point)
+    return points
+
+
+def _code_snapshot_matrix(
+    database: Path,
+    source: dict[str, Any],
+) -> list[list[Any]] | None:
+    """Load one exact immutable snapshot selected by the recipe directory."""
+    with connect_database(database, readonly=True) as connection:
+        row = connection.execute(
+            "SELECT sh.snapshot_json FROM sheets sh "
+            "JOIN workbook_versions wv ON wv.id=sh.workbook_version_id "
+            "JOIN source_files sf ON sf.id=wv.source_file_id "
+            "WHERE sf.relative_path=? AND wv.version_number=? AND sh.sheet_name=?",
+            (
+                str(source.get("relative_path") or ""),
+                int(source.get("_version_number") or 0),
+                str(source.get("sheet_name") or ""),
+            ),
+        ).fetchone()
+    if row is None:
+        return None
+    try:
+        matrix = json.loads(row[0] or "null")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(matrix, list):
+        return None
+    return [item if isinstance(item, list) else [item] for item in matrix]
+
+
+def _collect_code_xy_points(
+    database: Path,
+    recipe_codes: list[str],
+) -> tuple[list[dict[str, str]], list[dict[str, Any]], list[str]]:
+    """Resolve unique role pages and parse their snapshots without leaking internals."""
+    code_rows: list[dict[str, str]] = []
+    points: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    seen: set[str] = set()
+    for requested in recipe_codes:
+        display_code = str(requested or "").strip()
+        result = lookup_recipe_code(database, display_code, include_private=True)
+        key = str(result.get("recipe_code_key") or "")
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        code_rows.append({"recipe_code": display_code, "recipe_code_key": key})
+        sources = list(result.get("sources", []))
+        for folder_role, role in (("recipe", "X"), ("data", "Y")):
+            role_sources = [
+                source for source in sources if source.get("folder_role") == folder_role
+            ]
+            if not role_sources:
+                warnings.append(f"{display_code}: 找不到 {folder_role.title()} 來源，該角色留白。")
+                continue
+            if len(role_sources) > 1:
+                warnings.append(
+                    f"{display_code}: {folder_role.title()} 有 {len(role_sources)} 個同編號來源，"
+                    "為避免誤合併已排除。"
+                )
+                continue
+            source = role_sources[0]
+            if source.get("review_status") == "review_required":
+                warnings.append(
+                    f"{display_code}: {folder_role.title()} 來源需要人工確認，已排除。"
+                )
+                continue
+            matrix = _code_snapshot_matrix(database, source)
+            if matrix is None:
+                warnings.append(
+                    f"{display_code}: {folder_role.title()} 的匯入快照無法讀取，已排除。"
+                )
+                continue
+            points.extend(
+                _code_snapshot_points(
+                    matrix,
+                    role=role,
+                    recipe_code=display_code,
+                    relative_path=str(source.get("relative_path") or ""),
+                    sheet_name=str(source.get("sheet_name") or ""),
+                )
+            )
+    return code_rows, points, list(dict.fromkeys(warnings))
+
+
+def _code_catalog(
+    code_rows: list[dict[str, str]],
+    points: list[dict[str, Any]],
+    warnings: list[str],
+) -> dict[str, Any]:
+    grouped: dict[str, dict[str, Any]] = {}
+    for point in points:
+        key = str(point["key"])
+        target = grouped.setdefault(
+            key,
+            {
+                "key": key,
+                "role": point["role"],
+                "normalized_name": point["normalized_name"],
+                "step_name": point["step_name"],
+                "unit": point["unit"],
+                "_raw_names": set(),
+                "_numeric_codes": set(),
+                "numeric_value_count": 0,
+            },
+        )
+        target["_raw_names"].add(str(point["original_variable"]))
+        if point.get("numeric_value") is not None:
+            target["_numeric_codes"].add(str(point["recipe_code"]))
+            target["numeric_value_count"] += 1
+
+    x: list[dict[str, Any]] = []
+    y: list[dict[str, Any]] = []
+    for target in grouped.values():
+        if not target["numeric_value_count"]:
+            continue
+        target["raw_names"] = ", ".join(sorted(target.pop("_raw_names")))
+        target["code_count"] = len(target.pop("_numeric_codes"))
+        unit = (
+            f" ({target['unit']})"
+            if target.get("unit")
+            and str(target["unit"]).casefold() not in str(target["raw_names"]).casefold()
+            else ""
+        )
+        step = f"{target['step_name']} · " if target.get("step_name") else ""
+        target["label"] = (
+            f"{step}{target['raw_names']}{unit} · "
+            f"{target['code_count']}/{len(code_rows)} codes"
+        )
+        (x if target["role"] == "X" else y).append(target)
+    ordering = lambda item: (
+        str(item.get("step_name") or ""),
+        str(item.get("normalized_name") or ""),
+        str(item.get("unit") or ""),
+    )
+    return {
+        "x": sorted(x, key=ordering),
+        "y": sorted(y, key=ordering),
+        "warnings": list(warnings),
+    }
+
+
+def code_xy_variable_catalog(database: Path, recipe_codes: list[str]) -> dict[str, Any]:
+    """List numeric X/Y variables found in unique folder-role Recipe/Data snapshots.
+
+    Recipe code selection is exact.  The catalog is the union across requested
+    codes; a variable may therefore be absent from some exported rows.
+    """
+    code_rows, points, warnings = _collect_code_xy_points(database, recipe_codes)
+    return _code_catalog(code_rows, points, warnings)
+
+
+def _code_export_columns(features: list[dict[str, Any]], role: str) -> dict[str, str]:
+    names: dict[str, str] = {}
+    used: set[str] = set()
+    for feature in features:
+        pieces = [role]
+        if role == "X" and feature.get("step_name"):
+            pieces.append(_slug(feature["step_name"], "step").casefold())
+        pieces.append(_slug(feature.get("normalized_name"), "variable").casefold())
+        base = "_".join(pieces)
+        name = base
+        suffix = 2
+        while name in used:
+            name = f"{base}_{suffix}"
+            suffix += 1
+        used.add(name)
+        names[str(feature["key"])] = name
+    return names
+
+
+def build_code_xy_export(
+    database: Path,
+    recipe_codes: list[str],
+    x_keys: list[str],
+    y_keys: list[str],
+    y_aggregation: str = "median",
+) -> dict[str, Any]:
+    """Build one wide row per Recipe code plus traceable raw and dictionary rows."""
+    if y_aggregation not in Y_AGGREGATIONS:
+        raise ValueError(f"Unsupported Y aggregation: {y_aggregation}")
+    code_rows, points, warnings = _collect_code_xy_points(database, recipe_codes)
+    if not code_rows:
+        raise ValueError("At least one Recipe code is required.")
+    catalog = _code_catalog(code_rows, points, warnings)
+    available_x = {str(item["key"]): item for item in catalog["x"]}
+    available_y = {str(item["key"]): item for item in catalog["y"]}
+    selected_x = [available_x[key] for key in dict.fromkeys(x_keys) if key in available_x]
+    selected_y = [available_y[key] for key in dict.fromkeys(y_keys) if key in available_y]
+    if not selected_x:
+        raise ValueError("Select at least one numeric Recipe variable for X.")
+    if not selected_y:
+        raise ValueError("Select at least one numeric Data variable for Y.")
+
+    x_columns = _code_export_columns(selected_x, "X")
+    y_columns = _code_export_columns(selected_y, "Y")
+    selected_keys = set(x_columns) | set(y_columns)
+    value_columns = [*x_columns.values(), *y_columns.values()]
+    wide_by_code: dict[str, dict[str, Any]] = {
+        row["recipe_code_key"]: {
+            "recipe_code": row["recipe_code"],
+            **{column: None for column in value_columns},
+        }
+        for row in code_rows
+    }
+    point_groups: defaultdict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    raw_long: list[dict[str, Any]] = []
+    code_keys_by_display = {row["recipe_code"]: row["recipe_code_key"] for row in code_rows}
+    for point in points:
+        feature_key = str(point["key"])
+        if feature_key not in selected_keys:
+            continue
+        code_key = code_keys_by_display.get(str(point["recipe_code"]))
+        if not code_key:
+            continue
+        point_groups[(code_key, feature_key)].append(point)
+        raw_long.append(
+            {
+                "role": point["role"],
+                "recipe_code": point["recipe_code"],
+                "variable": point["normalized_name"],
+                "original_variable": point["original_variable"],
+                "step": point["step_name"],
+                "row_label": point["row_label"],
+                "context": json.dumps(
+                    point.get("context", {}), ensure_ascii=False, default=str
+                ),
+                "raw_value": point["raw_value"],
+                "numeric_value": point["numeric_value"],
+                "unit": point["unit"],
+                "source_file": point["source_file"],
+                "source_sheet": point["source_sheet"],
+                "source_cell": point["source_cell"],
+            }
+        )
+
+    conflict_count = 0
+    for (code_key, feature_key), group in point_groups.items():
+        numeric = [float(item["numeric_value"]) for item in group if item["numeric_value"] is not None]
+        if feature_key in x_columns:
+            unique = set(numeric)
+            if len(unique) == 1:
+                wide_by_code[code_key][x_columns[feature_key]] = numeric[0]
+            elif len(unique) > 1:
+                conflict_count += 1
+        elif feature_key in y_columns:
+            wide_by_code[code_key][y_columns[feature_key]] = _aggregate(numeric, y_aggregation)
+    if conflict_count:
+        warnings.append(
+            f"{conflict_count} 個 Recipe code／X 變數有互相衝突的數值，wide 已留白；raw_long 全數保留。"
+        )
+
+    dictionary: list[dict[str, Any]] = []
+    for feature in selected_x:
+        dictionary.append(
+            {
+                "role": "X",
+                "export_column": x_columns[str(feature["key"])],
+                "normalized_variable": feature["normalized_name"],
+                "original_variable_examples": feature["raw_names"],
+                "step": feature["step_name"],
+                "unit": feature["unit"],
+                "code_coverage": f"{feature['code_count']}/{len(code_rows)}",
+                "aggregation": "one value; conflicting duplicates left blank",
+                "source_section": "Recipe folder snapshot",
+            }
+        )
+    for feature in selected_y:
+        dictionary.append(
+            {
+                "role": "Y",
+                "export_column": y_columns[str(feature["key"])],
+                "normalized_variable": feature["normalized_name"],
+                "original_variable_examples": feature["raw_names"],
+                "step": "",
+                "unit": feature["unit"],
+                "code_coverage": f"{feature['code_count']}/{len(code_rows)}",
+                "aggregation": f"{y_aggregation} within each Recipe code",
+                "source_section": "Data folder snapshot",
+            }
+        )
+    return {
+        "wide": list(wide_by_code.values()),
+        "raw_long": raw_long,
+        "dictionary": dictionary,
+        "warnings": list(dict.fromkeys(warnings)),
+    }
+
+
+def code_xy_export_zip(package: dict[str, Any]) -> bytes:
+    """Pack a code-based X/Y package using the same public CSV contract."""
+    stream = BytesIO()
+    readme = (
+        "Etch Data Tool：Recipe-code X/Y 匯出\n"
+        "ml_xy_wide.csv：每個 Recipe code 一列；X_ 是 Recipe 數值，Y_ 是 Data 數值。\n"
+        "selected_raw_long.csv：保留所選變數的原始文字、數值、單位與 Excel 相對位置。\n"
+        "variable_dictionary.csv：說明輸出欄名、來源名稱、step、單位、涵蓋率與聚合方式。\n"
+        "Y 同一 metric 有多點時依匯出設定聚合；預設為 median。缺少的變數維持空白，不補值。\n"
     )
     warnings = [str(value) for value in package.get("warnings", []) if value]
     if warnings:

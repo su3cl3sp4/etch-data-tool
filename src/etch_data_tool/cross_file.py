@@ -62,6 +62,26 @@ DATA_SIGNALS = (
     "量測",
 )
 INTEGRATED_SHEETS = {"main", "tool model", "tool rcp", "data"}
+FOLDER_ROLE_ALIASES = {
+    "main": "main",
+    "mains": "main",
+    "index": "main",
+    "recipe": "recipe",
+    "recipes": "recipe",
+    "rcp": "recipe",
+    "data": "data",
+    "datas": "data",
+    "result": "data",
+    "results": "data",
+    "log": "log",
+    "logs": "log",
+    "toolmodel": "tool_model",
+    "toolmodels": "tool_model",
+}
+FILENAME_ROLE_SUFFIXES = {
+    "recipe": ("recipe", "rcp"),
+    "data": ("data", "result", "results"),
+}
 
 
 def normalize_recipe_code(value: Any) -> str:
@@ -76,6 +96,75 @@ def normalize_recipe_code(value: Any) -> str:
     text = unicodedata.normalize("NFKC", str(value)).translate(HYPHENS)
     text = text.replace("\u200b", "").replace("\ufeff", "")
     return re.sub(r"\s+", "", text.strip()).casefold()
+
+
+def loose_recipe_code_key(value: Any) -> str:
+    """Return a forgiving search-only key; never use it to create links.
+
+    Engineers often omit spaces or hyphens while searching.  Those marks are
+    removed here solely for candidate discovery.  Exact Recipe/Data linking
+    continues to use :func:`normalize_recipe_code`, where meaningful
+    separators remain intact.
+    """
+    return re.sub(r"[\s\-_.]+", "", normalize_recipe_code(value))
+
+
+def source_folder_role(relative_path: str, root_name: str | None = None) -> str:
+    """Classify a source by its top-level folder, independent of Excel layout."""
+    del root_name  # The selected common root is not itself a source role.
+    portable = str(relative_path or "").replace("\\", "/").strip("/")
+    parts = [part for part in portable.split("/") if part]
+    # Only an explicit first-level child folder is a role signal.  A common
+    # input root is often named simply ``data``; treating that root name as a
+    # Data role would disable the existing generic parser for every direct
+    # workbook.  The UI therefore asks users to select the common parent.
+    candidates = parts[:1] if len(parts) > 1 else []
+    for candidate in candidates:
+        key = re.sub(
+            r"[^a-z0-9\u4e00-\u9fff]+",
+            "",
+            unicodedata.normalize("NFKC", candidate).casefold(),
+        )
+        if key in FOLDER_ROLE_ALIASES:
+            return FOLDER_ROLE_ALIASES[key]
+        if key in {"主目錄", "主檔", "實驗目錄"}:
+            return "main"
+        if key in {"配方", "製程配方"}:
+            return "recipe"
+        if key in {"數據", "資料", "量測", "結果"}:
+            return "data"
+        if key in {"機台", "機台規格"}:
+            return "tool_model"
+        if key in {"紀錄", "記錄"}:
+            return "log"
+    return "unclassified"
+
+
+def recipe_code_from_filename(file_name: str, folder_role: str) -> str:
+    """Return the code-bearing part of a role-folder workbook filename.
+
+    Some teams keep the role visible in filenames such as
+    ``ABC123 recipe.xlsx`` or ``ABC123_data.xlsx``.  A trailing marker is
+    removed only when it agrees with the explicit parent-folder role and is
+    separated from the code by whitespace or punctuation.  This keeps a Data
+    workbook named ``ABC123 recipe.xlsx`` unchanged instead of guessing that
+    ``recipe`` is disposable there.
+    """
+    stem = unicodedata.normalize("NFKC", Path(str(file_name)).stem).translate(HYPHENS)
+    stem = stem.strip()
+    suffixes = FILENAME_ROLE_SUFFIXES.get(str(folder_role or "").casefold())
+    if not stem or not suffixes:
+        return stem
+    marker = "|".join(re.escape(value) for value in suffixes)
+    match = re.fullmatch(
+        rf"(?P<code>.+?)[\s._-]+(?:{marker})",
+        stem,
+        flags=re.IGNORECASE,
+    )
+    if match is None:
+        return stem
+    code = match.group("code").rstrip(" ._-")
+    return code if normalize_recipe_code(code) else stem
 
 
 def split_recipe_codes(value: Any) -> list[str]:
@@ -133,7 +222,7 @@ def _matrix(value: Any) -> list[list[Any]]:
     return [row if isinstance(row, list) else [row] for row in parsed]
 
 
-def _explicit_codes(
+def find_recipe_code_cells(
     matrix: list[list[Any]], start_row: int, start_column: int
 ) -> list[tuple[str, str]]:
     """Find explicit label/value Recipe codes and their original coordinates."""
@@ -192,6 +281,10 @@ def _explicit_codes(
     return list(unique.values())
 
 
+# Backward-compatible private name used by the artifact importer.
+_explicit_codes = find_recipe_code_cells
+
+
 def _artifact_type(predicted_type: Any, sheet_name: str, matrix: list[list[Any]]) -> str:
     predicted = str(predicted_type or "").strip().casefold()
     if predicted in {"recipe", "recipe_step"}:
@@ -229,7 +322,7 @@ def _current_versions(
     connection.row_factory = sqlite3.Row
     return list(
         connection.execute(
-            "SELECT irf.workbook_version_id,sf.file_name,sf.relative_path "
+            "SELECT irf.workbook_version_id,sf.file_name,sf.relative_path,sf.folder_role "
             "FROM import_run_files irf "
             "JOIN source_files sf ON sf.id=irf.source_file_id "
             "WHERE irf.import_run_id=? AND irf.workbook_version_id IS NOT NULL "
@@ -317,14 +410,20 @@ def _insert_artifacts(
         main_sheets[int(version_id)].add(str(source_sheet or "main").strip().casefold())
 
     file_by_version = {
-        int(row["workbook_version_id"]): (str(row["file_name"]), str(row["relative_path"]))
+        int(row["workbook_version_id"]): (
+            str(row["file_name"]),
+            str(row["relative_path"]),
+            str(row["folder_role"] or "unclassified"),
+        )
         for row in current
     }
     blocks = connection.execute(
-        f"SELECT db.id,db.start_row,db.start_column,db.predicted_type,db.data_json,"
+        f"SELECT db.id,COALESCE(db.start_row,1),COALESCE(db.start_column,1),"
+        f"db.predicted_type,COALESCE(db.data_json,sh.snapshot_json),"
         f"sh.workbook_version_id,sh.sheet_name "
-        f"FROM detected_blocks db JOIN sheets sh ON sh.id=db.sheet_id "
-        f"WHERE sh.workbook_version_id IN ({placeholders}) ORDER BY db.id",
+        f"FROM sheets sh LEFT JOIN detected_blocks db ON db.sheet_id=sh.id "
+        f"WHERE sh.workbook_version_id IN ({placeholders}) "
+        f"ORDER BY sh.id,COALESCE(db.id,0)",
         version_ids,
     ).fetchall()
     output: list[dict[str, Any]] = []
@@ -335,16 +434,21 @@ def _insert_artifacts(
         if str(sheet_name).strip().casefold() in main_sheets.get(version_id, set()):
             continue
         matrix = _matrix(data_json)
-        if not matrix:
+        file_name, relative_path, folder_role = file_by_version[version_id]
+        if folder_role == "main":
             continue
-        file_name, relative_path = file_by_version[version_id]
-        filename_code = Path(file_name).stem.strip()
+        filename_stem = Path(file_name).stem.strip()
+        filename_code = recipe_code_from_filename(file_name, folder_role)
         filename_key = normalize_recipe_code(filename_code)
         explicit = _explicit_codes(matrix, int(start_row), int(start_column))
         explicit_by_key: defaultdict[str, list[tuple[str, str]]] = defaultdict(list)
         for raw_code, cell in explicit:
             explicit_by_key[normalize_recipe_code(raw_code)].append((raw_code, cell))
-        artifact_type = _artifact_type(predicted, str(sheet_name), matrix)
+        artifact_type = (
+            folder_role
+            if folder_role in {"recipe", "data", "log", "tool_model"}
+            else _artifact_type(predicted, str(sheet_name), matrix)
+        )
 
         status = "unmatched"
         source_cell = _coordinate(int(start_row), int(start_column), 0, 0)
@@ -352,7 +456,27 @@ def _insert_artifacts(
         code_key = filename_key
         code_source = "filename"
         confidence = 0.9
-        if len(explicit_by_key) == 1:
+        filename_is_authoritative = folder_role in {"recipe", "data"}
+        if filename_is_authoritative:
+            # In the explicit Recipe/Data folders the agreed contract is one
+            # code-named workbook per source page.  A page can legitimately
+            # mention parent/child/previous codes in its cells, so those values
+            # must never erase the filename lookup key.
+            if len(explicit_by_key) == 1:
+                explicit_key, occurrences = next(iter(explicit_by_key.items()))
+                source_cell = occurrences[0][1]
+                if explicit_key == filename_key:
+                    code_source = "filename_and_cell"
+                    confidence = 0.99
+                else:
+                    status = "conflict"
+                    code_source = "filename_cell_conflict"
+                    confidence = 0.7
+            elif len(explicit_by_key) > 1:
+                status = "conflict"
+                code_source = "filename_multiple_cells_conflict"
+                confidence = 0.6
+        elif len(explicit_by_key) == 1:
             code_key, occurrences = next(iter(explicit_by_key.items()))
             raw_code, source_cell = occurrences[0]
             code_source = "cell"
@@ -377,6 +501,8 @@ def _insert_artifacts(
         # code.  Its role stays unknown and therefore cannot silently enter X/Y.
         metadata = {
             "relative_path": relative_path,
+            "folder_role": folder_role,
+            "filename_stem": filename_stem,
             "filename_code": filename_code,
             "filename_code_key": filename_key,
             "explicit_codes": [
@@ -389,14 +515,15 @@ def _insert_artifacts(
         }
         artifact_id = connection.execute(
             "INSERT INTO recipe_artifacts(workbook_version_id,block_id,artifact_type,"
-            "raw_recipe_code,recipe_code_key,code_source,source_sheet,source_cell,confidence,"
-            "review_status,metadata_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "raw_recipe_code,recipe_code_key,recipe_code_search_key,code_source,source_sheet,"
+            "source_cell,confidence,review_status,metadata_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 version_id,
-                int(block_id),
+                int(block_id) if block_id is not None else None,
                 artifact_type,
                 raw_code or None,
                 code_key or None,
+                loose_recipe_code_key(raw_code) or loose_recipe_code_key(filename_code) or None,
                 code_source,
                 str(sheet_name),
                 source_cell,
@@ -413,16 +540,21 @@ def _insert_artifacts(
                 "source_sheet": str(sheet_name),
                 "artifact_type": artifact_type,
                 "recipe_code_key": code_key,
-                "candidate_code_keys": sorted(
-                    {
-                        key
-                        for key in [filename_key, *explicit_by_key]
-                        if key
-                    }
+                "candidate_code_keys": (
+                    [filename_key]
+                    if filename_is_authoritative and filename_key
+                    else sorted(
+                        {
+                            candidate_key
+                            for candidate_key in [filename_key, *explicit_by_key]
+                            if candidate_key
+                        }
+                    )
                 ),
                 "confidence": confidence,
                 "review_status": status,
                 "relative_path": relative_path,
+                "folder_role": folder_role,
             }
         )
     return output
@@ -564,6 +696,11 @@ def refresh_cross_file_directory(
     run_codes = _run_code_map(connection, version_ids)
     artifacts = _insert_artifacts(connection, current, run_codes)
     _link_artifacts(connection, int(import_run_id), artifacts, run_codes)
+    refresh_recipe_search_index(
+        connection,
+        version_ids,
+        generation=f"import:{int(import_run_id)}",
+    )
 
     link_pages: defaultdict[str, set[tuple[int, int, str]]] = defaultdict(set)
     for status, run_id, version_id, source_sheet in connection.execute(
@@ -600,3 +737,47 @@ def refresh_cross_file_directory(
         "unmatched_artifacts": len(current_statuses.get("unmatched", set())),
         "conflict_artifacts": len(current_statuses.get("conflict", set())),
     }
+
+
+def ensure_recipe_search_index(connection: sqlite3.Connection) -> bool:
+    """Create the optional trigram Recipe-code index when SQLite supports FTS5."""
+    try:
+        connection.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS recipe_code_fts USING fts5("
+            "recipe_code_key UNINDEXED,recipe_code_search_key,tokenize='trigram')"
+        )
+    except sqlite3.OperationalError:
+        return False
+    return True
+
+
+def refresh_recipe_search_index(
+    connection: sqlite3.Connection,
+    version_ids: list[int],
+    *,
+    generation: str | None = None,
+) -> None:
+    """Refresh the bounded substring index for the current directory snapshot."""
+    if not ensure_recipe_search_index(connection):
+        return
+    connection.execute("DELETE FROM recipe_code_fts")
+    if version_ids:
+        placeholders = ",".join("?" for _ in version_ids)
+        connection.execute(
+            "INSERT INTO recipe_code_fts(recipe_code_key,recipe_code_search_key) "
+            "SELECT recipe_code_key,MIN(recipe_code_search_key) FROM ("
+            f"SELECT recipe_code_key,recipe_code_search_key FROM recipe_artifacts "
+            f"WHERE workbook_version_id IN ({placeholders}) "
+            "UNION ALL "
+            f"SELECT recipe_code_key,recipe_code_search_key FROM standardized_runs "
+            f"WHERE workbook_version_id IN ({placeholders})"
+            ") WHERE COALESCE(recipe_code_key,'')<>'' "
+            "AND COALESCE(recipe_code_search_key,'')<>'' GROUP BY recipe_code_key",
+            (*version_ids, *version_ids),
+        )
+    if generation is not None:
+        connection.execute(
+            "INSERT INTO recipe_code_index_state(id,generation) VALUES(1,?) "
+            "ON CONFLICT(id) DO UPDATE SET generation=excluded.generation",
+            (generation,),
+        )

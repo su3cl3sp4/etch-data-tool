@@ -10,7 +10,11 @@ from openpyxl.utils import get_column_letter
 
 from .extract import normalize_field_name
 from .config import load_yaml
-from .cross_file import normalize_recipe_code, split_recipe_codes
+from .cross_file import (
+    find_recipe_code_cells,
+    normalize_recipe_code,
+    split_recipe_codes,
+)
 
 
 REQUIRED_SHEETS = {"main", "tool model", "tool rcp", "data"}
@@ -130,7 +134,10 @@ def _range(value: Any) -> tuple[float | None, float | None, str | None]:
 def _header_index(headers: list[Any]) -> dict[str, int]:
     aliases = {
         "node": {"node"},
-        "experiment_id": {"experimentid", "runid", "doeid", "testid"},
+        "experiment_id": {
+            "experimentid", "runid", "doeid", "testid", "trackingkey",
+            "experimentno", "experimentnumber", "實驗編號", "實驗代碼",
+        },
         "lot_id": {"lot", "lotid"},
         "wafer_id": {"wafer", "waferid"},
         "part_id": {"part", "partid"},
@@ -138,7 +145,10 @@ def _header_index(headers: list[Any]) -> dict[str, int]:
         "layer": {"layer"},
         "operation_no": {"openo", "operationno", "operationnumber", "operno"},
         "tv": {"tv", "tvno", "tvnumber"},
-        "recipe_code": {"rcpcode", "recipecode", "recipeid", "recipename"},
+        "recipe_code": {
+            "rcp", "recipe", "rcpcode", "recipecode", "rcpid", "recipeid",
+            "recipename", "配方", "配方代碼", "配方編號",
+        },
         "recipe_purpose": {"purposeofrcp", "recipepurpose", "purpose"},
         "por_start": {"porstart"},
         "por_end": {"porend"},
@@ -302,6 +312,193 @@ def _main_runs(
                 "file": file_name,
                 "sheet": sheet["name"],
                 "message": "main 缺少 tool version / generation；跨機台版本比較前需要補上。",
+                "severity": "warning",
+            }
+        )
+    return runs, issues
+
+
+def _looks_like_recipe_code(value: Any) -> bool:
+    """Return whether a value is plausible enough for Main-directory discovery."""
+    text = str(value or "").strip()
+    if not text or len(text) > 160 or " " in text:
+        return False
+    return bool(
+        re.search(r"[A-Za-z\u4e00-\u9fff]", text)
+        and (re.search(r"\d", text) or re.search(r"[-_./]", text))
+    )
+
+
+def _folder_main_runs(
+    file_name: str,
+    relative_path: str,
+    sheets: list[dict[str, Any]],
+    known_recipe_codes: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build a sparse Main catalog without requiring any fixed worksheet schema.
+
+    Folder placement is the user's declaration that the workbook is a Main
+    source.  Parsing only discovers Recipe-code locations; failure to discover
+    one never prevents the immutable worksheet snapshot from being imported.
+    """
+    occurrences: list[dict[str, Any]] = []
+    known_recipe_codes = known_recipe_codes or {}
+    for sheet in sheets:
+        matrix = sheet.get("matrix", [])
+        if not matrix:
+            continue
+        # Label/value and inline forms, for example ``Recipe Code | ABC-01`` or
+        # ``Recipe Code: ABC-01``.
+        for raw_code, cell in find_recipe_code_cells(matrix, 1, 1):
+            match = re.search(r"(\d+)$", cell)
+            row_number = int(match.group(1)) if match else 1
+            occurrences.append(
+                {
+                    "code": raw_code,
+                    "cell": cell,
+                    "row": row_number,
+                    "sheet": sheet,
+                    "metadata": {},
+                }
+            )
+
+        # Folder filenames form a safe exact-code dictionary.  This catches a
+        # Main layout whose Recipe column has an unfamiliar header without
+        # guessing that arbitrary text is a code.
+        if known_recipe_codes:
+            for row_number, row in enumerate(matrix, 1):
+                for column_number, value in enumerate(row, 1):
+                    for candidate in split_recipe_codes(value):
+                        key = normalize_recipe_code(candidate)
+                        if key not in known_recipe_codes:
+                            continue
+                        occurrences.append(
+                            {
+                                "code": candidate,
+                                "cell": _coordinate(row_number, column_number),
+                                "row": row_number,
+                                "sheet": sheet,
+                                "metadata": {},
+                            }
+                        )
+
+        # Table form.  The header can be anywhere in the worksheet and every
+        # nonblank value below the Recipe-code column is considered, not just
+        # the first row.
+        for header_row, headers in enumerate(matrix, 1):
+            indexes = _header_index(headers)
+            code_column = indexes.get("recipe_code")
+            if code_column is None:
+                continue
+            adjacent = _cell(matrix, header_row, code_column + 1)
+            # A code immediately to the right is a key/value row, already
+            # handled above; it is not a table header.
+            if _looks_like_recipe_code(adjacent):
+                continue
+            blank_streak = 0
+            for row_number in range(header_row + 1, len(matrix) + 1):
+                raw_value = _cell(matrix, row_number, code_column)
+                row_values = matrix[row_number - 1]
+                if not any(value not in (None, "") for value in row_values):
+                    blank_streak += 1
+                    if blank_streak >= 2:
+                        break
+                    continue
+                blank_streak = 0
+                if raw_value in (None, ""):
+                    continue
+                if _key(raw_value) in {
+                    "rcp", "recipe", "rcpcode", "recipecode", "recipeid",
+                    "配方", "配方代碼", "配方編號",
+                }:
+                    break
+                codes = split_recipe_codes(raw_value)
+                if not codes:
+                    continue
+                metadata = {
+                    str(header): _serialize(_cell(matrix, row_number, column))
+                    for column, header in enumerate(headers, 1)
+                    if header not in (None, "")
+                }
+                external_column = indexes.get("experiment_id")
+                external = (
+                    _usable(_cell(matrix, row_number, external_column))
+                    if external_column is not None
+                    else None
+                )
+                for raw_code in codes:
+                    candidate_key = normalize_recipe_code(raw_code)
+                    if (
+                        candidate_key not in known_recipe_codes
+                        and not _looks_like_recipe_code(raw_code)
+                    ):
+                        continue
+                    occurrences.append(
+                        {
+                            "code": raw_code,
+                            "cell": _coordinate(row_number, code_column),
+                            "row": row_number,
+                            "sheet": sheet,
+                            "metadata": metadata,
+                            "external_run_id": external,
+                        }
+                    )
+
+    unique: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for item in occurrences:
+        for raw_code in split_recipe_codes(item.get("code")):
+            code_key = normalize_recipe_code(raw_code)
+            if not code_key:
+                continue
+            occurrence_key = (
+                str(item["sheet"]["name"]),
+                str(item["cell"]),
+                code_key,
+            )
+            unique[occurrence_key] = {**item, "code": raw_code}
+
+    runs: list[dict[str, Any]] = []
+    for ordinal, item in enumerate(unique.values(), 1):
+        sheet = item["sheet"]
+        row_number = int(item["row"])
+        recipe_code = str(item["code"])
+        metadata = dict(item.get("metadata") or {})
+        if not metadata:
+            # Preserve nearby human context without pretending it is a fixed
+            # schema.  The full sheet remains available separately as a grid.
+            matrix_row = sheet.get("matrix", [])[row_number - 1]
+            metadata = {
+                f"column_{column}": _serialize(value)
+                for column, value in enumerate(matrix_row, 1)
+                if value not in (None, "")
+            }
+        run_key = (
+            f"{relative_path}|folder-main|{sheet['name']}|{item['cell']}|"
+            f"{ordinal}:{normalize_recipe_code(recipe_code)}"
+        )
+        runs.append(
+            {
+                "file_name": file_name,
+                "relative_path": relative_path,
+                "run_key": run_key,
+                "external_run_id": item.get("external_run_id"),
+                "source_sheet": sheet["name"],
+                "source_row": row_number,
+                "source_cell": item["cell"],
+                "recipe_code": recipe_code,
+                "metadata": metadata,
+            }
+        )
+    issues: list[dict[str, Any]] = []
+    if not runs:
+        issues.append(
+            {
+                "type": "main_recipe_code_not_found",
+                "file": file_name,
+                "message": (
+                    "這份 Main Excel 已完整保存，但目前找不到 Recipe/RCP code；"
+                    "可稍後修正來源格式再重新匯入。"
+                ),
                 "severity": "warning",
             }
         )
@@ -617,6 +814,9 @@ def parse_standardized_workbook(
     relative_path: str,
     sheets: list[dict[str, Any]],
     config_dir: Path | None = None,
+    *,
+    folder_role: str = "unclassified",
+    known_recipe_codes: dict[str, str] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Parse an integrated template or a stand-alone Main index into traceable runs."""
     output: dict[str, list[dict[str, Any]]] = {
@@ -630,6 +830,16 @@ def parse_standardized_workbook(
         "standardized_log_values": [],
         "issues": [],
     }
+    if folder_role == "main":
+        runs, issues = _folder_main_runs(
+            file_name,
+            relative_path,
+            sheets,
+            known_recipe_codes,
+        )
+        output["standardized_runs"].extend(runs)
+        output["issues"].extend(issues)
+        return output
     mapped = _sheet_map(sheets)
     integrated_workbook = is_standardized_workbook(sheets)
     main_candidate = find_main_index_sheet(sheets, workbook_name=file_name)

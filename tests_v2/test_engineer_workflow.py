@@ -6,9 +6,13 @@ import csv
 import zipfile
 
 import pytest
+from openpyxl import Workbook
 
 from etch_data_tool.engineer_workflow import (
+    build_code_xy_export,
     build_xy_export,
+    code_xy_export_zip,
+    code_xy_variable_catalog,
     detail_grid,
     search_standardized_runs,
     standardized_run_count,
@@ -82,6 +86,17 @@ def _assert_public_mapping(mapping: dict[str, object]) -> None:
 def _csv_rows(payload: bytes) -> list[dict[str, str]]:
     text = payload.decode("utf-8-sig")
     return list(csv.DictReader(text.splitlines()))
+
+
+def _write_one_sheet(path: Path, rows: list[list[object]]) -> None:
+    """Write one synthetic folder-role workbook without imposing a template."""
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "One Page"
+    for row in rows:
+        sheet.append(row)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    workbook.save(path)
 
 
 def test_searches_recipe_experiment_and_tool_without_public_technical_fields(
@@ -417,3 +432,157 @@ def test_detail_grids_keep_duplicate_sample_ids_and_chambers_separate() -> None:
     assert {"SAME [欄 2]", "SAME [欄 3]"} <= set(data_grid[-1])
     log_grid = detail_grid(detail, "log")
     assert {(row["Chamber"], row["t0"]) for row in log_grid} == {("A", "1"), ("B", "2")}
+
+
+def test_code_xy_export_uses_snapshot_tables_key_values_and_union(tmp_path: Path) -> None:
+    """Folder Recipe numbers become X and Data points become median Y per code."""
+    data = tmp_path / "input"
+    _write_one_sheet(
+        data / "Recipe" / "CODE-A.xlsx",
+        [
+            ["Recipe Code", "CODE-A"],
+            [],
+            ["Parameter", "Value"],
+            ["Time (s)", 10],
+            ["Pressure (mTorr)", 5],
+            ["Comment", "retain this text"],
+            [],
+            ["Step", "Power (W)", "Step No"],
+            ["Main", 100, 1],
+            ["Over", 120, 2],
+        ],
+    )
+    _write_one_sheet(
+        data / "Recipe" / "CODE-B.xlsx",
+        [
+            ["Recipe Code", "CODE-B"],
+            [],
+            ["Parameter", "Value"],
+            ["Time (s)", "operator-note"],
+            ["Pressure (mTorr)", 7],
+        ],
+    )
+    _write_one_sheet(
+        data / "Data" / "CODE-A.xlsx",
+        [
+            ["Sample", "Site", "CD (nm)", "Index"],
+            ["A1", "Center", 50, 1],
+            ["A2", "Edge", 54, 2],
+        ],
+    )
+    _write_one_sheet(
+        data / "Data" / "CODE-B.xlsx",
+        [
+            ["Metric", "B1", "B2"],
+            ["CD (nm)", 60, 64],
+            ["Sample ID", "B1", "B2"],
+        ],
+    )
+    database = tmp_path / "code_xy.db"
+    import_directory(data, database)
+
+    catalog = code_xy_variable_catalog(database, ["CODE-A", "CODE-B"])
+    assert set(catalog) == {"x", "y", "warnings"}
+    assert not catalog["warnings"]
+    assert {
+        (item["normalized_name"], item["step_name"])
+        for item in catalog["x"]
+    } >= {
+        ("time", ""),
+        ("power", "Main"),
+        ("power", "Over"),
+    }
+    forbidden_identifiers = {
+        "recipe_code",
+        "sample",
+        "site",
+        "index",
+        "step",
+        "step_no",
+    }
+    assert not forbidden_identifiers.intersection(
+        {item["normalized_name"] for item in [*catalog["x"], *catalog["y"]]}
+    )
+    time_key = next(
+        item["key"]
+        for item in catalog["x"]
+        if item["normalized_name"] == "time" and not item["step_name"]
+    )
+    cd_key = next(
+        item["key"] for item in catalog["y"] if item["normalized_name"] == "cd"
+    )
+    package = build_code_xy_export(
+        database,
+        ["CODE-A", "CODE-B"],
+        [time_key],
+        [cd_key],
+    )
+
+    assert list(package) == ["wide", "raw_long", "dictionary", "warnings"]
+    assert {tuple(row) for row in package["wide"]} == {
+        ("recipe_code", "X_time", "Y_cd")
+    }
+    wide = {row["recipe_code"]: row for row in package["wide"]}
+    assert wide["CODE-A"] == {"recipe_code": "CODE-A", "X_time": 10.0, "Y_cd": 52.0}
+    assert wide["CODE-B"] == {"recipe_code": "CODE-B", "X_time": None, "Y_cd": 62.0}
+    assert any(
+        row["recipe_code"] == "CODE-B"
+        and row["role"] == "X"
+        and row["raw_value"] == "operator-note"
+        and row["numeric_value"] is None
+        for row in package["raw_long"]
+    )
+    assert len([row for row in package["raw_long"] if row["role"] == "Y"]) == 4
+    for section in ("wide", "raw_long", "dictionary"):
+        for row in package[section]:
+            _assert_public_mapping(row)
+            assert str(tmp_path) not in " ".join(str(value) for value in row.values())
+
+    payload = code_xy_export_zip(package)
+    with zipfile.ZipFile(BytesIO(payload)) as archive:
+        assert {
+            "ml_xy_wide.csv",
+            "selected_raw_long.csv",
+            "variable_dictionary.csv",
+            "README.txt",
+        } <= set(archive.namelist())
+
+
+def test_code_xy_duplicate_role_source_is_warned_and_excluded(tmp_path: Path) -> None:
+    """Same-role duplicate pages never silently contribute or merge X values."""
+    data = tmp_path / "input"
+    _write_one_sheet(
+        data / "Recipe" / "OK.xlsx",
+        [["Time (s)", 8]],
+    )
+    _write_one_sheet(
+        data / "Data" / "OK.xlsx",
+        [["Sample", "CD (nm)"], ["O1", 40]],
+    )
+    for vendor, value in (("vendor_a", 10), ("vendor_b", 20)):
+        _write_one_sheet(
+            data / "Recipe" / vendor / "DUP.xlsx",
+            [["Time (s)", value]],
+        )
+    _write_one_sheet(
+        data / "Data" / "DUP.xlsx",
+        [["Sample", "CD (nm)"], ["D1", 50], ["D2", 54]],
+    )
+    database = tmp_path / "duplicate_code_xy.db"
+    import_directory(data, database)
+
+    catalog = code_xy_variable_catalog(database, ["OK", "DUP"])
+    assert any("DUP" in warning and "Recipe" in warning and "排除" in warning for warning in catalog["warnings"])
+    time_key = next(item["key"] for item in catalog["x"] if item["normalized_name"] == "time")
+    cd_key = next(item["key"] for item in catalog["y"] if item["normalized_name"] == "cd")
+    package = build_code_xy_export(database, ["OK", "DUP"], [time_key], [cd_key])
+    wide = {row["recipe_code"]: row for row in package["wide"]}
+
+    assert wide["OK"]["X_time"] == 8.0
+    assert wide["DUP"]["X_time"] is None
+    assert wide["DUP"]["Y_cd"] == 52.0
+    assert not any(
+        row["recipe_code"] == "DUP" and row["role"] == "X"
+        for row in package["raw_long"]
+    )
+    assert any("DUP" in warning and "排除" in warning for warning in package["warnings"])

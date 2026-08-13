@@ -25,7 +25,10 @@ from etch_data_tool.database import connect_database, initialize_database
 from etch_data_tool.excel_launcher import open_excel_at_cell
 from etch_data_tool.engineer_workflow import (
     Y_AGGREGATIONS,
+    build_code_xy_export,
     build_xy_export,
+    code_xy_export_zip,
+    code_xy_variable_catalog,
     detail_grid,
     detail_sections,
     detail_source_location,
@@ -39,7 +42,7 @@ from etch_data_tool.engineer_workflow import (
     xy_variable_catalog,
 )
 from etch_data_tool.import_service import import_directory
-from etch_data_tool.recipe_directory import lookup_recipe_code, suggest_recipe_codes
+from etch_data_tool.recipe_directory import lookup_recipe_code, search_main_recipe_codes
 from etch_data_tool.recipe_analysis import (
     analysis_ready_long,
     analysis_ready_wide,
@@ -722,6 +725,40 @@ def _save_selection(database: Path, run_ids: set[int]) -> None:
     st.session_state["selected_standardized_runs"] = sorted(run_ids)
 
 
+def _code_selection_state(database: Path) -> set[str]:
+    """Return Recipe codes selected for the folder-based X/Y workflow."""
+    database_key = _database_identity(database)
+    if st.session_state.get("code_selection_database") != database_key:
+        st.session_state["code_selection_database"] = database_key
+        st.session_state["selected_recipe_codes"] = []
+        st.session_state.pop("active_recipe_code", None)
+    return {
+        str(value).strip()
+        for value in st.session_state.get("selected_recipe_codes", [])
+        if str(value).strip()
+    }
+
+
+def _save_code_selection(database: Path, recipe_codes: set[str]) -> None:
+    """Persist the human-facing Recipe-code selection for the current database."""
+    st.session_state["code_selection_database"] = _database_identity(database)
+    st.session_state["selected_recipe_codes"] = sorted(recipe_codes)
+
+
+def _open_recipe_detail(recipe_code: str) -> None:
+    """Navigate from the Main directory to one code's internal detail page."""
+    st.session_state["active_recipe_code"] = recipe_code
+    st.session_state["active_recipe_section"] = "Main"
+    st.rerun()
+
+
+def _close_recipe_detail() -> None:
+    """Return to the previous Main-directory search without losing its query."""
+    st.session_state.pop("active_recipe_code", None)
+    st.session_state.pop("active_recipe_section", None)
+    st.rerun()
+
+
 def _run_label(run: dict[str, object]) -> str:
     return (
         f"{run.get('recipe_code') or '無 Recipe'} ｜ "
@@ -847,18 +884,21 @@ def _render_code_source_page(
     *,
     key_prefix: str,
 ) -> None:
-    """Render one indexed source page without exposing internal trace fields."""
-    status = str(source.get("review_status") or "available")
-    if status == "linked":
-        st.success("此來源已和 Main 關係連結。")
-    elif status == "review_required":
-        st.warning("同一 code 有多個來源或內容衝突；全部保留供核對，目前不自動選定。")
-    else:
-        st.info("已由 Recipe code 找到來源；沒有 Main 也可以直接查看。")
+    """Render one complete imported worksheet in a human-facing Excel grid."""
+    role = str(source.get("folder_role") or "unclassified")
+    role_label = {
+        "main": "Main",
+        "recipe": "Recipe",
+        "data": "Data",
+        "log": "Log",
+        "tool_model": "Tool Model",
+        "unclassified": "其他資料",
+    }.get(role, role)
     relative_path = str(source.get("relative_path") or "")
     sheet_name = str(source.get("sheet_name") or "")
     source_cell = str(source.get("source_cell") or "A1")
-    st.caption(f"原始位置：{relative_path} › {sheet_name}!{source_cell}")
+    st.markdown(f"**{role_label} 匯入時的儲存格值預覽**")
+    st.caption(f"來源：{relative_path} › {sheet_name}!{source_cell}")
     try:
         window = database_sheet_window(
             database,
@@ -875,12 +915,11 @@ def _render_code_source_page(
             height=min(820, 120 + len(window.frame) * 34),
         )
         st.caption(window.note)
+        st.caption("畫面最多顯示 120 列 × 35 欄；按下方按鈕可查看完整原始 Excel。")
     except (KeyError, OSError, ValueError) as exc:
         st.info(f"此頁仍可開啟原始 Excel，但目前沒有可重建的網格：{exc}")
     source_path = Path(str(source.get("_source_path") or ""))
-    with st.expander("複製原始 Excel 路徑"):
-        st.code(str(source_path), language=None)
-    if st.button("檢查同步並在 Excel 開啟", key=f"{key_prefix}_open"):
+    if st.button("在原始 Excel 開啟這個位置", key=f"{key_prefix}_open"):
         sync = _source_sync(source_path, str(source.get("_sha256") or ""))
         if sync.status != "synchronized":
             st.warning(f"{sync.message} 請重新匯入後再開啟，避免看到不同版本。")
@@ -898,12 +937,11 @@ def _render_code_main_detail(
     *,
     recipe_code_key: str,
 ) -> None:
-    """Show optional Main enrichment while keeping it out of the lookup prerequisite."""
-    st.subheader("Main 補充資訊（有資料才顯示）")
-    st.dataframe(
-        pd.DataFrame(
-            [
-                {
+    """Show Main directory rows and the exact imported Excel page behind one row."""
+    st.subheader("Main 實驗目錄")
+    main_frame = pd.DataFrame(
+        [
+            {
                     "Experiment ID": item.get("experiment_id"),
                     "RCP code": item.get("recipe_code"),
                     "node": item.get("node"),
@@ -915,196 +953,226 @@ def _render_code_main_detail(
                     "tool version": item.get("tool_version"),
                     "tool ID": item.get("tool_id"),
                     "chamber": item.get("chamber"),
-                }
-                for item in main_entries
-            ]
-        ),
+                    "來源檔案": item.get("relative_path"),
+                    "位置": (
+                        f"{item.get('sheet_name')}!{item.get('source_cell') or 'A1'}"
+                    ),
+            }
+            for item in main_entries
+        ]
+    )
+    always_visible = {"RCP code", "來源檔案", "位置"}
+    visible_columns = [
+        column
+        for column in main_frame.columns
+        if column in always_visible
+        or main_frame[column].map(lambda value: value not in (None, "")).any()
+    ]
+    st.dataframe(
+        main_frame[visible_columns],
         **_stretch_kwargs(st.dataframe),
         hide_index=True,
         height=min(420, 84 + len(main_entries) * 35),
     )
-    by_run = {int(item["_run_id"]): item for item in main_entries}
-    run_id = int(
-        st.selectbox(
-            "查看一筆 Main 實驗",
-            list(by_run),
-            format_func=lambda value: (
-                f"{by_run[int(value)].get('experiment_id') or '無 Experiment ID'} ｜ "
-                f"{by_run[int(value)].get('tool_id') or '無機台'} / "
-                f"{by_run[int(value)].get('chamber') or '無腔體'}"
-            ),
-            key=f"code_main_{recipe_code_key}",
+    with st.expander("查看 Main 原始頁面（需要核對時再開）"):
+        by_run = {int(item["_run_id"]): item for item in main_entries}
+        run_id = int(
+            st.selectbox(
+                "選擇一筆 Main 實驗",
+                list(by_run),
+                format_func=lambda value: (
+                    f"{by_run[int(value)].get('experiment_id') or '未提供實驗編號'} ｜ "
+                    f"{by_run[int(value)].get('relative_path')} › "
+                    f"{by_run[int(value)].get('sheet_name')}!"
+                    f"{by_run[int(value)].get('source_cell') or 'A1'}"
+                ),
+                key=f"code_main_{recipe_code_key}",
+            )
+        )
+        _render_code_source_page(
+            database,
+            {**by_run[run_id], "folder_role": "main"},
+            key_prefix=f"code_main_source_{recipe_code_key}_{run_id}",
+        )
+
+
+def _render_recipe_code_detail_page(database: Path, recipe_code: str) -> None:
+    """Render a selected Main code as an internal page with Recipe/Data links."""
+    result = lookup_recipe_code(database, recipe_code, include_private=True)
+    main_entries = cast(list[dict[str, Any]], result["main_entries"])
+    if not main_entries:
+        st.warning("這個 Recipe code 已不在目前的 Main 目錄，可能需要重新搜尋或重新匯入。")
+        if st.button("← 返回 Main 目錄", type="primary", key="stale_code_back"):
+            _close_recipe_detail()
+        return
+
+    display_code = str(main_entries[0].get("recipe_code") or recipe_code)
+    recipe_code_key = str(result["recipe_code_key"])
+    top = st.columns([1, 4, 2])
+    if top[0].button("← 返回 Main 目錄", key=f"detail_back_{recipe_code_key}"):
+        _close_recipe_detail()
+    top[1].subheader(display_code)
+    selected_codes = _code_selection_state(database)
+    selected = recipe_code_key in selected_codes
+    selection_label = "✓ 已加入匯出清單" if selected else "＋ 加入 X/Y 匯出清單"
+    if top[2].button(selection_label, key=f"detail_select_{recipe_code_key}"):
+        updated = set(selected_codes)
+        if selected:
+            updated.discard(recipe_code_key)
+        else:
+            updated.add(recipe_code_key)
+        _save_code_selection(database, updated)
+        st.rerun()
+
+    st.caption(
+        f"Main 中共有 {len(main_entries)} 筆使用此 code 的實驗；"
+        f"目前已選 {len(_code_selection_state(database))} 個 code 準備匯出。"
+    )
+    _render_code_main_detail(
+        database,
+        main_entries,
+        recipe_code_key=recipe_code_key,
+    )
+
+    sources = cast(list[dict[str, Any]], result["sources"])
+    grouped: dict[str, list[dict[str, Any]]] = {"recipe": [], "data": []}
+    for source in sources:
+        role = str(source.get("folder_role") or "unclassified")
+        if role in grouped:
+            grouped[role].append(source)
+
+    available_roles = [role for role in ("recipe", "data") if grouped[role]]
+    if not available_roles:
+        st.info("Main 已收錄此 code，但目前尚未匯入同名 Recipe 或 Data 檔。")
+        return
+
+    labels = {"recipe": "Recipe 詳細頁", "data": "Data 詳細頁"}
+    st.subheader("相關詳細資料")
+    role = str(
+        st.radio(
+            "切換頁面",
+            available_roles,
+            format_func=lambda value: labels[str(value)],
+            horizontal=True,
+            key=f"detail_role_{recipe_code_key}",
         )
     )
-    selected = _selection_state(database)
-    if st.button(
-        "加入 X/Y 選取清單" if run_id not in selected else "已在 X/Y 選取清單",
-        disabled=run_id in selected,
-        key=f"code_add_run_{recipe_code_key}_{run_id}",
-    ):
-        _save_selection(database, selected | {run_id})
-        st.rerun()
-    detail = standardized_run_detail(database, run_id)
-    sections = detail_sections(detail)
-    labels = {str(item["key"]): str(item["label"]) for item in sections}
-    for integrated_key in ("main", "tool model", "tool RCP", "log", "data"):
-        if integrated_key in labels:
-            labels[integrated_key] = integrated_key
-    st.subheader("標準模板內容")
-    tab = st.radio(
-        "查看分頁",
-        list(labels),
-        format_func=lambda value: labels[str(value)],
-        horizontal=True,
-        key=f"code_detail_{recipe_code_key}_{run_id}",
-    )
-    if str(tab).startswith("related:"):
-        location = detail_source_location(detail, str(tab))
-        if location is not None:
-            window = database_sheet_window(
-                database,
-                str(location["relative_path"]),
-                int(location["version_number"]),
-                str(location["sheet"]),
-                [str(location["cell"])],
-                maximum_rows=100,
-                maximum_columns=35,
+    role_sources = grouped[role]
+    if len(role_sources) > 1:
+        st.warning(
+            f"找到 {len(role_sources)} 份同 code 的 {labels[role]}。"
+            "系統不會替你猜其中一份，請先確認來源。"
+        )
+    source_index = 0
+    if len(role_sources) > 1:
+        source_index = int(
+            st.selectbox(
+                "選擇來源檔案",
+                list(range(len(role_sources))),
+                format_func=lambda index: (
+                    f"{role_sources[int(index)].get('relative_path')} › "
+                    f"{role_sources[int(index)].get('sheet_name')}"
+                ),
+                key=f"detail_source_{recipe_code_key}_{role}",
             )
-            st.dataframe(
-                style_source_window(window),
-                **_stretch_kwargs(st.dataframe),
-                height=min(820, 120 + len(window.frame) * 34),
-            )
-    else:
-        grid = detail_grid(detail, str(tab))
-        if grid:
-            st.dataframe(
-                pd.DataFrame(grid),
-                **_stretch_kwargs(st.dataframe),
-                hide_index=True,
-                height=min(700, 86 + len(grid) * 35),
-            )
-    _open_selected_source(
-        detail,
-        str(tab),
-        f"code_open_main_{recipe_code_key}_{run_id}_{tab}",
+        )
+    _render_code_source_page(
+        database,
+        role_sources[source_index],
+        key_prefix=f"detail_source_{recipe_code_key}_{role}_{source_index}",
     )
 
 
 def _recipe_code_directory_page(database: Path) -> None:
-    """Render the scalable Recipe-code-first workflow for heterogeneous Excel."""
-    if not _count(database, "recipe_artifacts") and not _count(database, "standardized_runs"):
-        _search_page(database)
+    """Search Main only, then navigate to one code's internal detail page."""
+    active_code = str(st.session_state.get("active_recipe_code") or "")
+    if active_code:
+        _render_recipe_code_detail_page(database, active_code)
         return
-    st.header("搜尋實驗")
+
+    st.header("Main 實驗目錄")
     st.caption(
-        "先用完整 Recipe code 走索引查詢；不要求標準 Main，也不需要所有 Excel 格式一致。"
+        "搜尋只查 Main 裡的 Recipe code，不會把 Recipe／Data 明細混進結果。"
+        "可以只輸入 ABC、ABC1 或記得的中間片段；選定完整 code 後再進入詳細頁。"
     )
-    entered = st.text_input(
-        "搜尋 Recipe code 或 main 資訊",
-        value=str(st.session_state.get("recipe_code_input", "")),
-        placeholder="輸入完整 code，例如 RCP-A-001",
+    database_key = _database_identity(database)
+    query_state = f"recipe_code_query::{database_key}"
+    with st.form("recipe_code_search_form"):
+        entered = st.text_input(
+            "搜尋 Main 的 Recipe code",
+            value=str(st.session_state.get(query_state) or ""),
+            placeholder="例如 ABC、ABC1 或 ABC123",
+        )
+        submitted = st.form_submit_button("搜尋", type="primary")
+    if submitted:
+        st.session_state[query_state] = entered.strip()
+    query = str(st.session_state.get(query_state) or "")
+    if not query:
+        st.info("輸入 Recipe code 的一部分即可開始。")
+        with st.expander("建議的資料夾與檔名"):
+            st.code(
+                "internal_input/\n"
+                "  Main/\n"
+                "    main_01.xlsx\n"
+                "  Recipe/\n"
+                "    ABC123 recipe.xlsx\n"
+                "  Data/\n"
+                "    ABC123 data.xlsx",
+                language=None,
+            )
+        return
+
+    suggestions = search_main_recipe_codes(database, query, limit=50)
+    if not suggestions:
+        st.warning(
+            "Main 目錄找不到相近的 Recipe code。請確認 Main Excel 已匯入，"
+            "或換一段 code 再搜尋。"
+        )
+        return
+
+    st.success(f"Main 目錄找到 {len(suggestions)} 個候選。")
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "Recipe code": item.get("recipe_code"),
+                    "Main 實驗數": int(item.get("main_entry_count") or 0),
+                    "符合方式": {
+                        "exact": "完整符合",
+                        "prefix": "開頭符合",
+                        "contains": "部分符合",
+                    }.get(str(item.get("match_type")), "部分符合"),
+                }
+                for item in suggestions
+            ]
+        ),
+        **_stretch_kwargs(st.dataframe),
+        hide_index=True,
+        height=min(520, 84 + len(suggestions) * 35),
     )
-    if entered.strip() != str(st.session_state.get("recipe_code_input", "")).strip():
-        st.session_state["recipe_code_input"] = entered.strip()
-        st.session_state.pop("recipe_code_suggestions", None)
-
-    with st.expander("只記得 code 開頭，列出少量候選"):
-        with st.form("recipe_prefix_form"):
-            prefix = st.text_input(
-                "Recipe code 開頭",
-                placeholder="至少輸入可縮小範圍的前綴",
-            )
-            find_prefix = st.form_submit_button("找候選 code")
-        if find_prefix:
-            st.session_state["recipe_code_suggestions"] = suggest_recipe_codes(
-                database,
-                prefix,
-                limit=30,
-            )
-        suggestions = st.session_state.get("recipe_code_suggestions", [])
-        if suggestions:
-            by_key = {str(item["recipe_code_key"]): item for item in suggestions}
-            suggestion_key = st.selectbox(
-                "候選 Recipe code",
-                list(by_key),
-                format_func=lambda key: (
-                    f"{by_key[key]['recipe_code']} ｜ {by_key[key]['source_count']} 個來源"
-                ),
-            )
-            if st.button("查詢這個候選 code"):
-                st.session_state["recipe_code_input"] = str(
-                    by_key[str(suggestion_key)]["recipe_code"]
-                )
-                st.rerun()
-        elif find_prefix:
-            st.info("找不到此前綴；請確認拼字，或使用下方一般關鍵字搜尋。")
-
-    query = entered.strip()
-    if query:
-        result = lookup_recipe_code(database, query, include_private=True)
-        if not result["found"]:
-            st.warning("找不到完全相同的 Recipe code。系統沒有用相似字串替你猜配對。")
-        else:
-            metrics = st.columns(2)
-            metrics[0].metric("相關來源頁", int(result["source_count"]))
-            metrics[1].metric("Main 補充紀錄", int(result["main_entry_count"]))
-            sources = cast(list[dict[str, Any]], result["sources"])
-            if sources:
-                st.subheader("Recipe code 相關來源")
-                st.dataframe(
-                    pd.DataFrame(
-                        [
-                            {
-                                "檔案": item.get("relative_path"),
-                                "分頁": item.get("sheet_name"),
-                                "內容角色": item.get("artifact_type"),
-                                "狀態": {
-                                    "linked": "已連結",
-                                    "review_required": "待確認",
-                                    "available": "可查看",
-                                }.get(str(item.get("review_status")), "可查看"),
-                                "資料區塊": item.get("block_count"),
-                            }
-                            for item in sources
-                        ]
-                    ),
-                    **_stretch_kwargs(st.dataframe),
-                    hide_index=True,
-                    height=min(420, 84 + len(sources) * 35),
-                )
-                source_index = int(
-                    st.selectbox(
-                        "查看一份來源",
-                        list(range(len(sources))),
-                        format_func=lambda index: (
-                            f"{sources[int(index)].get('relative_path')} › "
-                            f"{sources[int(index)].get('sheet_name')}"
-                        ),
-                        key=f"code_source_{result['recipe_code_key']}",
-                    )
-                )
-                _render_code_source_page(
-                    database,
-                    sources[source_index],
-                    key_prefix=f"code_source_{result['recipe_code_key']}_{source_index}",
-                )
-            else:
-                st.info("此 code 目前只有 Main 索引，尚未找到獨立來源頁。")
-            main_entries = cast(list[dict[str, Any]], result["main_entries"])
-            if main_entries:
-                _render_code_main_detail(
-                    database,
-                    main_entries,
-                    recipe_code_key=str(result["recipe_code_key"]),
-                )
-            else:
-                st.caption("沒有 Main 不影響來源查詢；Main 僅在存在時補充實驗與機台資訊。")
-
-    with st.expander("沒有完整 Recipe code：改用檔名、分頁或內容關鍵字"):
-        fallback = st.text_input("想找什麼？", key="code_fallback_keyword")
-        if fallback.strip():
-            _render_other_source_results(database, fallback)
+    by_key = {str(item["recipe_code_key"]): item for item in suggestions}
+    candidate_state = f"recipe_code_candidate::{database_key}"
+    selected_key = str(
+        st.selectbox(
+            "選擇要查看的 Recipe code",
+            list(by_key),
+            format_func=lambda key: str(by_key[str(key)].get("recipe_code") or key),
+            key=candidate_state,
+        )
+    )
+    selected_code = str(by_key[selected_key].get("recipe_code") or selected_key)
+    actions = st.columns([1, 1, 3])
+    if actions[0].button("查看 Recipe／Data", type="primary"):
+        _open_recipe_detail(selected_code)
+    selected_codes = _code_selection_state(database)
+    if actions[1].button(
+        "加入匯出清單",
+        disabled=selected_key in selected_codes,
+        key=f"directory_add_{selected_key}",
+    ):
+        _save_code_selection(database, selected_codes | {selected_key})
+        st.rerun()
+    actions[2].caption(f"目前已選 {len(selected_codes)} 個 code。")
 
 
 def _standardized_search_page(database: Path) -> None:
@@ -1280,7 +1348,7 @@ def _standardized_search_page(database: Path) -> None:
         st.info("請輸入 Recipe code、檔名或資料中的關鍵字，搜尋所有已匯入 Excel。")
 
 
-def _xy_export_page(database: Path) -> None:
+def _legacy_xy_export_page(database: Path) -> None:
     """Render the selected-run X/Y workflow and one-click ML package export."""
     st.header("選取與匯出")
     st.caption("選實驗、指定 Recipe 輸入為 X、TEM／量測結果為 Y，再下載一個分析資料包。")
@@ -1319,6 +1387,12 @@ def _xy_export_page(database: Path) -> None:
     )
     if st.button("清空並重新選擇"):
         _save_selection(database, set())
+        _save_code_selection(database, set())
+        st.session_state.pop("active_recipe_code", None)
+        st.session_state.pop("active_recipe_section", None)
+        st.session_state.pop("code_xy_export_signature", None)
+        st.session_state.pop("code_xy_export_package", None)
+        st.session_state.pop("code_xy_export_zip", None)
         st.session_state["main_navigation"] = "搜尋實驗"
         st.rerun()
 
@@ -1415,11 +1489,173 @@ def _xy_export_page(database: Path) -> None:
         )
 
 
+def _xy_export_page(database: Path) -> None:
+    """Build an ML-ready X/Y package from selected Recipe codes and raw snapshots."""
+    st.header("選取與匯出")
+    st.caption(
+        "每個 Recipe code 會成為一列；Recipe 頁的數字自動列為 X，"
+        "Data 頁的量測數字自動列為 Y。格式不同的 code 會取欄位聯集，缺值保持空白。"
+    )
+    selected_keys = _code_selection_state(database)
+    if not selected_keys:
+        st.info("請先到『搜尋實驗』查看 Main 目錄，將想比較的 Recipe code 加入匯出清單。")
+        return
+
+    selected_codes: list[str] = []
+    summary_rows: list[dict[str, object]] = []
+    stale_keys: set[str] = set()
+    for key in sorted(selected_keys):
+        result = lookup_recipe_code(database, key, include_private=False)
+        main_entries = cast(list[dict[str, Any]], result["main_entries"])
+        if not main_entries:
+            stale_keys.add(key)
+            continue
+        display_code = str(main_entries[0].get("recipe_code") or key)
+        selected_codes.append(display_code)
+        sources = cast(list[dict[str, Any]], result["sources"])
+        summary_rows.append(
+            {
+                "Recipe code": display_code,
+                "Main 實驗數": len(main_entries),
+                "Recipe 頁": sum(item.get("folder_role") == "recipe" for item in sources),
+                "Data 頁": sum(item.get("folder_role") == "data" for item in sources),
+            }
+        )
+    if stale_keys:
+        _save_code_selection(database, selected_keys - stale_keys)
+        st.warning(f"有 {len(stale_keys)} 個 code 已不在目前 Main 目錄，已從清單移除。")
+    if not selected_codes:
+        st.info("目前沒有仍存在於 Main 的 Recipe code，請返回搜尋後重新選取。")
+        return
+
+    st.subheader(f"1. 已選 {len(selected_codes)} 個 Recipe code")
+    st.dataframe(
+        pd.DataFrame(summary_rows),
+        **_stretch_kwargs(st.dataframe),
+        hide_index=True,
+        height=min(420, 84 + len(summary_rows) * 35),
+    )
+    actions = st.columns([1, 1, 4])
+    if actions[0].button("返回 Main 繼續選"):
+        st.session_state["main_navigation"] = "搜尋實驗"
+        st.session_state.pop("active_recipe_code", None)
+        st.rerun()
+    if actions[1].button("清空清單"):
+        _save_code_selection(database, set())
+        st.session_state.pop("code_xy_export_signature", None)
+        st.rerun()
+
+    catalog = code_xy_variable_catalog(database, selected_codes)
+    for warning in catalog["warnings"]:
+        st.warning(str(warning))
+    x_items = {str(item["key"]): item for item in catalog["x"]}
+    y_items = {str(item["key"]): item for item in catalog["y"]}
+    if not x_items or not y_items:
+        st.warning(
+            "目前無法同時找到可用的 X 與 Y。請確認每個 code 都有唯一的 Recipe／Data 檔，"
+            "且頁面中包含可辨識的標題與數值。原始文字仍保留在資料庫，不會被刪除。"
+        )
+        return
+
+    st.subheader("2. 確認要輸出的 X 與 Y")
+    st.caption("系統已先勾選全部辨識到的數值變數；不需要的欄位可以取消。")
+    selectors = st.columns(2)
+    selected_x = selectors[0].multiselect(
+        "X：Recipe 條件",
+        list(x_items),
+        default=list(x_items),
+        format_func=lambda key: str(x_items[str(key)]["label"]),
+    )
+    selected_y = selectors[1].multiselect(
+        "Y：Data／量測結果",
+        list(y_items),
+        default=list(y_items),
+        format_func=lambda key: str(y_items[str(key)]["label"]),
+    )
+    method = st.selectbox(
+        "同一 code 的同一 Y 有多個量測點時",
+        list(Y_AGGREGATIONS),
+        format_func=lambda value: Y_AGGREGATIONS[str(value)],
+    )
+    if not selected_x or not selected_y:
+        st.info("至少保留一個 X 與一個 Y 才能建立匯出資料包。")
+        return
+
+    signature = (
+        _database_identity(database),
+        tuple(sorted(selected_keys - stale_keys)),
+        tuple(str(value) for value in selected_x),
+        tuple(str(value) for value in selected_y),
+        str(method),
+    )
+    if st.button("建立 X/Y 資料包", type="primary"):
+        with st.spinner("正在從 Recipe／Data 匯入快照整理 X/Y…"):
+            package = build_code_xy_export(
+                database,
+                selected_codes,
+                [str(value) for value in selected_x],
+                [str(value) for value in selected_y],
+                y_aggregation=str(method),
+            )
+            st.session_state["code_xy_export_signature"] = signature
+            st.session_state["code_xy_export_package"] = package
+            st.session_state["code_xy_export_zip"] = code_xy_export_zip(package)
+    if st.session_state.get("code_xy_export_signature") != signature:
+        st.info("確認 X/Y 後按『建立 X/Y 資料包』，系統才會整理大量原始點。")
+        return
+
+    package = cast(dict[str, Any], st.session_state["code_xy_export_package"])
+    for warning in package["warnings"]:
+        st.warning(str(warning))
+    st.subheader("3. 匯出預覽")
+    st.dataframe(
+        pd.DataFrame(package["wide"]),
+        **_stretch_kwargs(st.dataframe),
+        hide_index=True,
+        height=min(500, 84 + len(package["wide"]) * 35),
+    )
+    st.caption(
+        "recipe_code 是每列索引；X_ 欄來自 Recipe，Y_ 欄來自 Data。"
+        "空白表示該 code 沒有該變數，系統不會自行補值。"
+    )
+    with st.expander("查看原始數值與 Excel 位置"):
+        raw_rows = cast(list[dict[str, object]], package["raw_long"])
+        st.dataframe(
+            pd.DataFrame(raw_rows[:500]),
+            **_stretch_kwargs(st.dataframe),
+            hide_index=True,
+            height=min(520, 84 + min(len(raw_rows), 500) * 35),
+        )
+        if len(raw_rows) > 500:
+            st.caption(f"畫面先顯示 500 筆；全部 {len(raw_rows)} 筆都會包含在下載檔。")
+    st.download_button(
+        "下載 X/Y 資料包（.zip）",
+        st.session_state["code_xy_export_zip"],
+        file_name="selected_recipe_code_xy_package.zip",
+        mime="application/zip",
+        type="primary",
+    )
+
+
 def _import_page(database: Path) -> None:
     st.header("匯入 Excel")
-    st.write("選擇資料夾後按一次匯入即可。已匯入且內容未改變的檔案會自動跳過。")
+    st.write(
+        "選擇同時包含 Main、Recipe、Data 子資料夾的共同上層，按一次即可更新。"
+        "每張工作表會先保存儲存格值快照與來源位置；格式不符或數字欄出現文字"
+        "都不會被拒絕或改寫。公式、圖片與版面仍以原始 Excel 為準。"
+    )
+    with st.expander("資料夾範例"):
+        st.code(
+            "internal_input/\n"
+            "  Main/\n"
+            "  Recipe/\n"
+            "  Data/\n"
+            "  Tool Model/   （選用）\n"
+            "  Log/          （選用）",
+            language=None,
+        )
     folder = Path(st.text_input("Excel 資料夾", "internal_input"))
-    if st.button("開始匯入", type="primary"):
+    if st.button("更新資料庫", type="primary"):
         if not folder.exists() or not folder.is_dir():
             st.error("找不到資料夾，請確認路徑。")
             return
@@ -1430,17 +1666,37 @@ def _import_page(database: Path) -> None:
             st.error(f"匯入未執行：{exc}")
             return
         _save_selection(database, set())
-        st.success("匯入完成")
+        _save_code_selection(database, set())
+        st.session_state.pop("active_recipe_code", None)
+        st.session_state.pop("active_recipe_section", None)
+        st.session_state.pop("code_xy_export_signature", None)
+        st.session_state.pop("code_xy_export_package", None)
+        st.session_state.pop("code_xy_export_zip", None)
+        st.success("更新完成；來源 Excel 沒有被修改。")
         columns = st.columns(4)
-        columns[0].metric("Recipe code 來源頁", report.get("cross_file_source_pages", 0))
-        columns[1].metric("Main 補充紀錄", report.get("standardized_runs", 0))
-        columns[2].metric("已確認關聯", report.get("cross_file_confirmed_links", 0))
-        columns[3].metric("待確認關聯", report.get("cross_file_review_links", 0))
-        technical = st.columns(4)
-        technical[0].metric("新增檔案版本", report["new_versions"])
-        technical[1].metric("未變更、已跳過", report["skipped_files"])
-        technical[2].metric("保留的欄位值", report["fields"])
-        technical[3].metric("資料提醒", report["warnings"])
+        columns[0].metric("本次看到的 Excel", len(result.get("files", [])))
+        columns[1].metric("新增或更新", report["new_versions"])
+        columns[2].metric("內容未變更", report["skipped_files"])
+        columns[3].metric("Main code 新紀錄", report.get("standardized_runs", 0))
+        role_counts: dict[str, int] = {}
+        for item in result.get("files", []):
+            role = str(item.get("folder_role") or "unclassified")
+            role_counts[role] = role_counts.get(role, 0) + 1
+        st.caption(
+            "資料夾掃描："
+            + "、".join(
+                f"{label} {role_counts.get(role, 0)}"
+                for role, label in (
+                    ("main", "Main"),
+                    ("recipe", "Recipe"),
+                    ("data", "Data"),
+                    ("tool_model", "Tool Model"),
+                    ("log", "Log"),
+                    ("unclassified", "其他"),
+                )
+                if role_counts.get(role, 0)
+            )
+        )
         if report.get("reprocessed_files"):
             st.info(
                 f"已替 {report['reprocessed_files']} 份舊版 Main 快照建立新版目錄解析；"
@@ -1673,7 +1929,10 @@ def _system_page(database: Path) -> None:
 def main() -> None:
     st.set_page_config(page_title="Recipe 實驗資料查詢", layout="wide")
     st.title("Recipe 實驗資料查詢")
-    st.caption("匯入各種版面的 Excel、先依 Recipe code 找原始資料；有可靠 run 關係時再選 X/Y 交給分析軟體。")
+    st.caption(
+        "Main 是實驗目錄；Recipe 與 Data 的原始單頁 Excel 是權威來源。"
+        "先找到 Recipe code，再打開完整來源，需要分析時才選 X/Y 匯出。"
+    )
     with st.sidebar.expander("設定（通常不用改）"):
         database = Path(st.text_input("資料庫位置", "data/etch_data.db"))
     page = st.sidebar.radio(

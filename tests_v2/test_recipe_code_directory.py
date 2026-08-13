@@ -293,9 +293,11 @@ def test_streamlit_exact_code_search_opens_a_source_without_main(tmp_path: Path)
 
     app = AppTest.from_file(str(app_path), default_timeout=20).run()
     app.sidebar.text_input[0].set_value(str(database)).run()
-    next(
+    search_input = next(
         item for item in app.text_input if item.label == "搜尋 Recipe code 或 main 資訊"
-    ).set_value("UI-CODE-88").run()
+    )
+    search_input.set_value("UI-CODE-88")
+    next(item for item in app.button if item.label == "搜尋").click().run()
 
     assert not app.exception
     assert any(item.value == "Recipe code 相關來源" for item in app.subheader)
