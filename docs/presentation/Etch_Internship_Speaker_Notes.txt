@@ -1,126 +1,61 @@
-Etch 暑期實習成果簡報｜逐頁 Speaker Notes
-========================================================================
+Etch 暑期實習成果簡報｜完整中文講稿（8 頁學術報告版）
+==============================================================================
 
 Slide 1｜Historical Experiment Data Foundation
 
-各位主管、mentor 與同事大家好。這次我想報告的是，我在約兩個月實習期間，針對 SPR／BSNR 相關 Etch 製程開發所觀察到的一個實際 workflow bottleneck，以及我如何用資料基礎與自動化工具去改善它。這份報告的重點不是宣稱我完成了 AI model 或 Digital Twin，而是說明：在 AI 前面，資料如何被留下、比較、配對與輸出，往往決定後續分析能不能有效率地進行。
+各位主管、mentor 與同事大家好。這份報告以較接近學術報告的方式，說明我在暑期實習中觀察到的研究資料流程問題、所提出的方法、目前完成的系統，以及它與後續 AI 分析和 Process Digital Twin 的關係。研究情境是 SPR／BSNR 相關 Etch 開發；我不延伸 BSNR 的定義，也不假設它在整體流程中的固定前後順序。核心問題是：歷史實驗雖然被保存在 Excel，但若不能快速找到正確 Recipe、連回對應 Data、保留來源位置並形成分析用 X/Y，它就仍然只是一個檔案紀錄，而不是可重用的工程資料。這次專案的定位是 Historical Experiment Data Foundation，不是重新開發 TunePro AI，也不宣稱已完成 Virtual DOE 或 Digital Twin。
 
-------------------------------------------------------------------------
+------------------------------------------------------------------------------
 
-Slide 2｜實驗的目的，是改善 loading 與 selectivity
+Slide 2｜研究問題
 
-我的實際工作情境是 SPR／BSNR 相關的 Etch 製程開發，主要關心 loading、selectivity 與 profile 等結果。工程師會設計不同的 Recipe split 或 DOE，改變 gas、power、pressure、time、step 等條件，再用 TEM 與其他量測確認效果。因此每一次 DOE 不只是一個結果數字，而是一組 Recipe structure、process conditions、量測資料與工程判斷的組合。這也代表，只要實驗持續累積，資料量與關聯複雜度會快速增加。下一頁我會把問題聚焦在：真正耗時的地方，常常不是模型訓練，而是資料進模型之前。
+這一頁定義研究問題。Etch Recipe 的複雜度來自多 step、多 parameter 與少量實際變更；結果端又有多個 TEM point、量測位置與文字結論。資料不是只有數字，但真正進入模型的 X 與 Y 通常需要是可確認的數值。第一個研究問題是，在不預設固定 schema 的情況下，如何把 Excel 先保存、搜尋並回到原始位置。第二個問題是，以 Recipe code 作為工程師最自然的索引，把 Main 目錄連到 Recipe 與 Data，但不要因為名稱相似就錯誤合併。第三個問題是，工程師看過多個 Recipe 後，如何選取真正需要的 X 與 Y，輸出給公司既有的機器學習軟體。這些問題的評估標準不是追求百分之百自動判讀，而是讓系統可用、結果可追溯、關聯策略保守，且不確定時由人確認。
 
-------------------------------------------------------------------------
+------------------------------------------------------------------------------
 
-Slide 3｜真正的 bottleneck，往往在 AI 之前
+Slide 3｜方法與系統架構
 
-實驗完成後，資料通常要再整理成 TunePro AI 可以使用的格式。這個過程包含找歷史檔案、確認 Recipe、比較不同 split、辨識真正被改動的 variables、把 TEM 或 measurement 對回正確實驗，最後再重新 formatting。模型本身也許已經有公司內部工具支援，但這些前置工作仍高度依賴人工，而且每一次分析都可能重做。這就是我看到的 Data Preparation bottleneck。我的專案沒有重新做一套 TunePro AI；我處理的是讓資料在進入 TunePro 之前更容易被準備與確認。
+方法上採取四層架構。Raw／Snapshot 層先保存儲存格值與來源位置，來源 Excel 不被修改。Discovery 層做版面與欄位候選判斷，但不確定的內容只警告，不拒絕匯入。Directory／Linking 層把 Main 資料夾視為實驗目錄，以保守正規化後的 exact Recipe code 連到 Recipe 與 Data；模糊或部分字串只用於搜尋候選，不用於永久自動關聯。Analysis-ready 層才由工程師選擇多個 X 與 Y，產生 wide table 與保留所有原始點的 raw-long。工程師的操作路徑是 Main experiment 找到 ABC123，介面內查看 Recipe 與 Data 的資料庫快照，若對內容有疑問才按另一個按鈕開原始 Excel。這樣可以兼顧使用直覺與資料治理。
 
-------------------------------------------------------------------------
+------------------------------------------------------------------------------
 
-Slide 4｜少數變動，藏在大量 steps 與 parameters 裡
+Slide 4｜系統實作與目前成果
 
-Etch Recipe 通常不是只有幾個欄位，而是很多 step，每個 step 又有很多 parameter。DOE 實際改動的可能只有兩三個 variables，但工程師要先從大量未變條件中把它們找出來。再加上不同年份、不同工程師或不同設備來源的 Excel 格式與命名不一致，例如 press 與 pressure 可能指向同類概念，人工比較就會非常耗時。更重要的是，TEM 結果如果沒有精確對回該 Recipe code 或 experiment，後續分析即使跑得很快，也可能是在分析錯誤的配對。
+實作結果可以用 Before／After 說明。過去工程師要先找檔、開檔、人工比較 Recipe、確認 Data 配對，再整理成 TunePro template。現在系統把這些步驟變成可重複流程：批次匯入、保存快照、建立 Main code 目錄、在介面內查看 Recipe 與 Data、選取多個 code，再輸出多 X／多 Y。資料錯誤不會在入口被拒絕或偷偷修正，而是保留 raw value 並提示。完成範圍包括 xlsx 與 xlsm、Recipe-code partial search、來源追溯、X/Y export、SQLite 版本與 WAL。這一頁右下角是重要研究邊界：我沒有建立 Virtual DOE model、沒有完成 Process Digital Twin，也沒有證明模型準確率提升。這些必須等公司真實資料、內部分析軟體與工程驗證才能評估。
 
-------------------------------------------------------------------------
+------------------------------------------------------------------------------
 
-Slide 5｜把重複整理，改成可重複執行的流程
+Slide 5｜查詢、比較與資料輸出
 
-這一頁是整個專案最直接的 Before／After。原本的流程，工程師必須先把資料找齊，再逐檔比較、配對與重排。改進後，工程師的動作應該收斂成匯入或選擇實驗，系統協助保存、比較、找差異、配對結果與輸出 template。這裡要強調，automation 的目的不是替工程師做 process judgment。系統只處理可重複、可規則化的整理工作，讓工程師把時間放在 DOE design、process understanding 與結果判讀。
+這是工程師的實際使用流程。第一步只搜尋 Main 目錄，因此畫面不會混入大量孤立的 Recipe 或 Data 頁。輸入 ABC 或 ABC1 可以找到 ABC123 候選；選定後才進入 exact code 的關聯頁。第二步在資料庫快照中查看 Recipe 和 Data，必要時才開 raw Excel。第三步選取數個 code 比較。第四步由工程師選擇 X 與 Y，因為不同實驗真正有意義的變數仍需製程判斷。X 的身分包含 step index、step name、parameter 與 unit，避免把不同 step 的同名參數錯誤合併。Y 保留 metric、unit、sample、site 與 context；wide table 需要一個 run 一列時，可對同一 run 的多 TEM points 使用 median，但 raw-long 仍完整保留每個點。最後輸出三份核心資料：機器學習用 wide、核對用 raw-long、以及變數定義與 coverage 的 dictionary。
 
-------------------------------------------------------------------------
+------------------------------------------------------------------------------
 
-Slide 6｜專案不是『存 Excel』，而是建立可學習的資料基礎
+Slide 6｜外部案例與方法論類比
 
-我把這套系統定位為 Historical Experiment Data Foundation，而不是單純資料庫。最底層先保存 raw source，包括檔案、分頁、儲存格與原始值，確保能追溯。第二層把 experiment、Recipe、steps、parameters 與 results 結構化。第三層才做 comparison、difference extraction 與 result mapping。最上層輸出 TunePro template 或 X/Y 資料。這種分層的好處是，即使解析規則未來需要調整，raw data 仍然保留，工程師也可以回到 Excel 核對。
-
-------------------------------------------------------------------------
-
-Slide 7｜從歷史 Excel 到 TunePro-ready template
-
-實際 workflow 以 Main 作為 experiment directory。工程師用 Recipe code 找到實驗，再連到對應 Recipe 與 Data。系統在資料庫介面中先還原工作表網格，只有工程師真的要看公式、圖片或完整格式時，才開原始 Excel。選過多個 Recipe code 後，系統可以把 Recipe 數值整理成多個 X，把 Data 或 TEM 結果整理成多個 Y，並保留每個值的來源位置。這樣 TunePro 前端準備流程可以更簡單，也比較容易做人工確認。
-
-------------------------------------------------------------------------
-
-Slide 8｜兩個月完成的是 Data Foundation，不是 Digital Twin
-
-這一頁是我希望最清楚的 scope boundary。我的實際成果是資料匯入、保存、Main code 導覽、Recipe／Data 追溯，以及多 code 的 X/Y 匯出流程。它可以支援 TunePro 前的 preparation，但它不是 Virtual DOE，也不是 Digital Twin，更不能宣稱已經建立跨站因果模型。對格式差異很大的 Excel，系統優先保存與還原，再做 best-effort 的數值抽取；不會假裝百分之百理解所有工程語意。這樣的設計比較符合研發資料的現實，也保留工程師最後確認的責任。
-
-------------------------------------------------------------------------
-
-Slide 9｜Old Data ≠ Dead Data
-
-這個案例的重點不是『高中生很天才』，而是歷史資料的再利用。NEOWISE 累積超過十年的全天空紅外線觀測，資料表接近兩千億筆。Matteo Paz 在 Caltech／IPAC 的研究中，建立新的機器學習方法去處理整個資料集，讓原本很難靠人工完整檢視的變化被重新看見。其實我看到這個故事時，第一個想到的不是天文，而是我們每天做的 DOE。每一次 experiment 都已經花過 wafer、tool time、TEM、measurement 與工程師的時間。問題是，做完之後，這些資料下一次還能不能被快速使用？所以這一頁的訊息很簡單：Old Data 不等於 Dead Data。新的價值有時不是重新做實驗，而是用更好的方式重新組織與分析既有資料。
+這三個案例不是要把半導體製程直接等同於太空或賽車，而是用來說明共同的方法論。NEOWISE 顯示歷史資料不等於死亡資料；當保存與分析方法進步，舊資料仍可能產生新知識。Apollo 13 的地面 simulator 讓工程團隊先驗證程序，再把可行方案交給太空中的 crew；這是先在模型或模擬環境嘗試、再進行高風險實體行動的工程精神，但不應把當年的系統直接稱為今天完整的 Digital Twin。F1 的真實 track time 與 setup changes 有限，因此 simulation 可先探索更多 variations，再把少數高價值候選帶回賽道。對 Etch DOE 的啟發是：若歷史 Recipe 與 Data 能形成可靠基礎，未來模型可以先縮小候選範圍，再由 wafer experiment、TEM 與工程師判斷完成實體驗證。
 
 Sources
-- https://neowise.ipac.caltech.edu/news/neowise20250411/
-- https://neowise.ipac.caltech.edu/news/neowise20240807/
+- Caltech/IPAC NEOWISE, NEOWISE Data Release and archival science (2025): https://neowise.ipac.caltech.edu/news/neowise20250411/
+- NASA, Apollo 13 Mission Details: https://www.nasa.gov/missions/apollo/apollo-13-mission-details/
+- NASA Technical Reports Server, Apollo flight procedures report: https://ntrs.nasa.gov/api/citations/19730023040/downloads/19730023040.pdf
+- McLaren Racing, A day in the life of an F1 test and development driver: https://www.mclaren.com/racing/partners/dell-technologies/a-day-in-the-life-of-a-f1-team-test-development-driver/
+- Formula 1, Beginner's guide to pre-season testing: https://www.formula1.com/en/latest/article/the-beginners-guide-to-f1-pre-season-testing.3CuYMLp6etxlynKLz0j7Ev
 
-------------------------------------------------------------------------
+------------------------------------------------------------------------------
 
-Slide 10｜同一份歷史資料，可以停在 Record，也可以成為 Knowledge
+Slide 7｜未來研究路線
 
-Fab 裡的 historical experiment 與 NASA 的歷史觀測有一個共同點：資料早已存在，但如果沒有整理、搜尋、比較與分析的方法，它很難持續產生價值。實驗做完只留一份 Excel 時，它首先是一筆 Record。當它被結構化、能依 Recipe code 找到、能比較不同 Recipe 時，它成為 Reusable Data。當它又能輸出給 TunePro AI 或其他 model，支援下一個 DOE 的問題設定時，它才開始累積成 Process Knowledge。我的專案主要是把資料從第一層推進到第二層，並建立通往第三層的介面。
-
-------------------------------------------------------------------------
-
-Slide 11｜Database is not the destination
-
-這一句是整個專案的核心。建立 database 本身不是目的。如果資料只是從 Excel 搬到另一個地方，工程價值很有限。真正的目的，是讓歷史 experiment 可以被下一次問題重新找到、比較與使用。Database 的角色是把 past experiments 記住並保持可追溯；AI 的角色才是從整理好的歷史中學習 pattern；而工程師負責定義問題、判斷結果與設計下一個 DOE。接著我想把這個邏輯延伸到為什麼未來會談到 Virtual DOE。
-
-------------------------------------------------------------------------
-
-Slide 12｜不能在真實系統上亂試，就先讓 model 幫忙嘗試
-
-1970 年 Apollo 13 發生事故後，真正的太空船在太空中，地面工程師不能直接碰它，也不能讓太空人在真實飛船上任意 trial-and-error。NASA 的資料記載，新程序必須先在 simulator 中寫出、測試，再傳給 crew。這裡我不會說 Apollo 13 當時正式使用了今天完整定義的 Digital Twin；比較準確的說法是，Apollo 時代的 ground simulator、system model 與 procedure simulation，代表現代 Digital Twin 思想的重要前身。它的工程精神是：當 physical system 太昂貴、太危險或不能隨意試錯時，先用模型把方案測過。
+未來發展要逐步成熟，不能從 Excel 一步跳到 Digital Twin。第一階段是實驗、Recipe 與 TEM 的數位化；第二階段是比較、差異辨識與輸出自動化，這是目前專案所在的位置。第三階段才是單一製程站點的參數與結果分析。第四階段需要加入歷史、tool condition、upstream context 與交互作用。第五階段的 Process Digital Twin 還要整合資料、統計或 AI、製程物理、設備行為與工程知識，並持續與真實系統同步和驗證。評估時，我建議不要只看模型 accuracy，而要先量搜尋 recall、匯入效率、來源追溯率、numeric coverage，以及工程師從查詢到 X/Y export 所需時間。限制方面，每種 Recipe 樣本少、上游站點極多且多數條件未觀測，因此分析只能作為候選方向與關聯證據，不能直接宣稱因果。
 
 Sources
-- https://www.nasa.gov/missions/apollo/apollo-13-mission-details/
-- https://ntrs.nasa.gov/api/citations/19730023040/downloads/19730023040.pdf
+- NIST, Digital Twins: https://www.nist.gov/digital-twins
+- NIST, Digital Twins for Advanced Manufacturing: https://www.nist.gov/programs-projects/digital-twins-advanced-manufacturing
 
-------------------------------------------------------------------------
+------------------------------------------------------------------------------
 
-Slide 13｜有限的 track time，需要更多 virtual exploration
+Slide 8｜三個 Takeaways
 
-F1 的對應不是單純說賽車也有 Digital Twin，而是它面對非常有限的真實測試時間。McLaren 的說明提到，賽道上可能只能試兩三項，但 simulator 團隊可以跑更多 setup variations，再把較有力量的候選帶回 track。Apollo 13 告訴我們，model 可以在不能亂試的系統上降低風險；F1 則告訴我們，model 可以在有限實體測試之前，先探索更多可能性。這個邏輯和 semiconductor 很接近：不是取代 physical experiment，而是讓每一次昂貴的 physical experiment 更有方向。
+最後有三個 Takeaways。第一，Data Foundation 先於 AI。若歷史實驗不能被找到、比較與追溯，後面的 TunePro 或機器學習只是更快地處理不可靠輸入。第二，系統必須符合工程師的實際工作方式，而不是要求所有 Recipe 先統一格式。Main 是實驗目錄，Recipe code 是關聯鍵，Recipe 與 Data 在介面中以接近原 Excel 的快照呈現，需要時才回到 raw Excel。第三，自動化的角色是提供證據與降低重複工作，不是取代工程判斷。系統可以協助形成多 X、多 Y、coverage、來源座標與警告；但關聯是否合理、候選是否值得做 wafer experiment，以及最終製程決策，仍由工程師完成。若要用一句話收尾：Database remembers，AI learns，Digital Twin predicts，Engineer decides。
 
-Sources
-- https://www.mclaren.com/racing/partners/dell-technologies/a-day-in-the-life-of-a-f1-team-test-development-driver/
-- https://www.formula1.com/en/latest/article/the-beginners-guide-to-f1-pre-season-testing.3CuYMLp6etxlynKLz0j7Ev
-
-------------------------------------------------------------------------
-
-Slide 14｜Virtual DOE before Physical DOE
-
-Semiconductor experiment 當然不像 Apollo 13 那麼危險，但每一次 Physical DOE 都有 wafer、tool time、measurement、TEM、cycle time 與 engineering resource 的成本。我們不可能把所有 gas、power、pressure、time 與 step combinations 都真的跑過。因此未來理想方向，是先用 model 在 virtual environment 中探索更多可能性，縮小 search space，再挑少數 candidate 做 wafer validation。這就是 Virtual DOE before Physical DOE。但我必須再次說明：目前我的專案還沒有完成 Virtual DOE。我的工作是先把歷史 experiment 變成可被未來 model 使用的資料基礎。
-
-------------------------------------------------------------------------
-
-Slide 15｜Digital Twin 必須逐步成熟，不能一步跳到終點
-
-未來方向不應該直接從 Excel 跳到 Digital Twin。第一階段是 Data Digitalization，把歷史 experiment、Recipe、TEM 與 results 留下來。第二階段是 Data Automation，自動 comparison、difference extraction 與 TunePro input preparation，這是我目前專案的主要範圍。第三階段才是透過 TunePro AI 或其他 model 做 single-experiment、single-process analysis。第四階段加入 upstream history、tool condition 與 variable interactions。第五階段才是能夠預測、做 Virtual DOE、optimization 與 candidate recommendation 的 Process Digital Twin。每一層都依賴前一層的資料品質與可追溯性。
-
-------------------------------------------------------------------------
-
-Slide 16｜下一步不只是 Parameters，而是 Relationships 與 Context
-
-當資料量與 context 累積到一定程度，分析問題可能不只是哪一個 gas flow、RF power 或 pressure 最重要，而是哪個 parameter 在什麼 process context 下最重要。這可能包含 upstream process history、tool condition，以及 variables 之間的 interaction。可以輕量借用 Attention 或 AlphaFold 帶給我們的直覺：複雜系統的資訊往往存在關係與 context 裡，不只存在單一 feature 的排名。但我不會說 AlphaFold 或 Attention 可以直接搬到 Etch；目前只是用這個概念說明未來分析問題可能如何升級。
-
-------------------------------------------------------------------------
-
-Slide 17｜Process Digital Twin 不等於純 AI
-
-真正成熟的 Process Digital Twin 不應只是用歷史資料訓練出來的黑盒 AI。它可能需要 Historical Data、AI 或 statistical model、plasma 與 etch physics、transport、reaction mechanism、tool behavior，以及工程師的 constraints 與 knowledge。NIST 對 advanced manufacturing digital twins 的討論也強調 data management、model validation、uncertainty 與可信度。對 Etch 而言，未來的 twin 可以協助預測 loading、selectivity 或 profile，做 Virtual DOE 與 candidate recommendation，但最終仍要用 physical wafer experiment 驗證，並把新結果回饋到資料與模型中。
-
-Sources
-- https://www.nist.gov/digital-twins
-- https://www.nist.gov/programs-projects/digital-twins-advanced-manufacturing
-
-------------------------------------------------------------------------
-
-Slide 18｜Database remembers. AI learns. Engineer decides.
-
-最後我想用四句話收斂。Database remembers：先讓歷史 experiment 被保存、追溯與比較。AI learns：讓 TunePro 或其他 model 能從整理好的資料中找 pattern。Digital Twin predicts：未來讓模型協助探索與縮小 search space。Engineer decides：真正的 process judgment、DOE design 與 physical validation 仍由工程師完成。所以我這兩個月做的不是 Digital Twin，而是前面最基礎、也最必要的一步：讓過去的 experiment 可以被記住、比較，而且更容易被 AI 使用。我希望最後做到的不是讓 AI 取代工程師，而是讓每一次實驗，都能讓下一次實驗更聰明。謝謝大家。
-
-------------------------------------------------------------------------
+------------------------------------------------------------------------------
